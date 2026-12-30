@@ -18,6 +18,7 @@
 #include <cmath>
 #include <array>
 #include <cstdint>
+#include <fstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -89,6 +90,16 @@ struct GenomeResult {
     uint64_t total_nt = 0;
 };
 
+// Hidden-congener (variant) detection thresholds (OVERNIGHT2 Phase 3).
+// Calibrated on controls: K-alone runs, 22 standard communities, 2%-error
+// community must produce zero variant rows.
+constexpr double VAR_HOST_MIN_EST = 96.0;   // host must be dominant
+constexpr double VAR_HOST_MIN_CORRCONT = 0.8;
+constexpr int VAR_MIN_DH = 2;               // error secondaries sit at dh=1
+constexpr int VAR_MAX_DH = 13;              // beyond ~50% div = junk
+constexpr double VAR_MIN_FRAC = 0.05;       // fraction of host keys w/ signal
+constexpr int VAR_MIN_KEYS = 30;
+
 class Profiler {
 public:
     int k_ = 9;
@@ -99,6 +110,7 @@ public:
     double min_naive_ = DET_MIN_NAIVE;
     double min_afrac_ = DET_MIN_AFRAC;
     int min_clearwins_ = 50;  // OR-alternative to afrac (OVERNIGHT2 Phase 1)
+    bool variants_ = true;    // hidden-congener detection (OVERNIGHT2 Phase 3)
     mutable double delta_estimated_ = 0;
     std::vector<std::string> genus_;  // parallel to names_; "" = unknown
 
@@ -647,6 +659,99 @@ public:
                 out.push_back(std::move(r));
             }
         }
+        // hidden-congener (variant) detection: secondary backings that no DB
+        // genome explains, recurring under a dominant host (OVERNIGHT2 Phase 3)
+        if (variants_) {
+            std::vector<char> dominant(ng, 0);
+            for (const auto& r : out)
+                if (r.level == "genome" && r.est_corr >= VAR_HOST_MIN_EST
+                    && !std::isnan(r.corr_cont)
+                    && r.corr_cont >= VAR_HOST_MIN_CORRCONT) {
+                    for (size_t g = 0; g < ng; ++g)
+                        if (names_[g] == r.name) { dominant[g] = 1; break; }
+                }
+            struct VStat {
+                int elig = 0, sig = 0;
+                long long dhsum = 0;
+                double copies = 0;
+            };
+            std::unordered_map<uint32_t, VStat> vs;
+            for (size_t u : mu) {
+                const auto& v = backings.at(static_cast<uint32_t>(u));
+                // eligibility: host present at this key (its own entry at dh<=1)
+                for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e)
+                    if (dominant[egid_[e]] && eham[e] <= 1)
+                        ++vs[egid_[e]].elig;
+                // unexplained secondary backings
+                int best_host_dh = 1 << 30;
+                int32_t best_host = -1;
+                double cnt = 0;
+                for (const auto& p : v) {
+                    int gmin = 1 << 30;
+                    for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e)
+                        gmin = std::min(gmin,
+                                        backing_hamming(p.first, eback_[e], k_));
+                    if (gmin < VAR_MIN_DH || gmin > VAR_MAX_DH)
+                        continue;  // explained by some genome, or junk
+                    // attribute to the closest dominant host at this key
+                    for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
+                        if (!dominant[egid_[e]] || eham[e] > 1) continue;
+                        int dh = backing_hamming(p.first, eback_[e], k_);
+                        if (dh < best_host_dh) {
+                            best_host_dh = dh;
+                            best_host = static_cast<int32_t>(egid_[e]);
+                        }
+                    }
+                    cnt += p.second;
+                }
+                if (best_host >= 0 && best_host_dh <= VAR_MAX_DH) {
+                    auto& s = vs[best_host];
+                    ++s.sig;
+                    s.dhsum += best_host_dh;
+                    s.copies += cnt;
+                }
+            }
+            for (const auto& kv : vs) {
+                const VStat& s = kv.second;
+                if (s.sig < VAR_MIN_KEYS || s.elig < 1) continue;
+                if (static_cast<double>(s.sig) / s.elig < VAR_MIN_FRAC) continue;
+                double mean_dh = static_cast<double>(s.dhsum) / s.sig;
+                // invert truncated-binomial mean E[dh | dh>=2, Binom(3k, d)]
+                double d_hat = mean_dh / (3.0 * k_);
+                for (int it = 0; it < 40; ++it) {
+                    double n = 3.0 * k_, q = 1.0 - d_hat;
+                    double p0 = std::pow(q, n);
+                    double p1 = n * d_hat * std::pow(q, n - 1);
+                    double trunc = 1.0 - p0 - p1;
+                    if (trunc < 1e-9) break;
+                    double mean_full = n * d_hat;
+                    double mean_trunc = (mean_full - p1) / trunc;  // E[dh|>=2]
+                    d_hat *= mean_dh / std::max(mean_trunc, 1e-9);
+                    d_hat = std::min(std::max(d_hat, 1e-4), 0.5);
+                }
+                GenomeResult r;
+                r.level = "variant";
+                r.name = "variant-under:" + names_[kv.first];
+                r.sketch = gsketch_[kv.first];
+                r.matched = s.elig;
+                r.assigned = s.sig;
+                r.div = d_hat;
+                r.naive = 100.0 * (1.0 - d_hat);
+                r.est = r.naive;
+                r.est_corr = bias_correct(r.est);
+                // variant ANI runs ~+3-4 high vs truth (selection toward
+                // host-explained backings); no calibrated CI yet — report NaN
+                // rather than a false interval. Treat est as an upper bound.
+                r.ci_lo = NAN;
+                r.ci_hi = NAN;
+                r.lambda = s.copies / std::max(s.elig, 1);
+                r.total_nt = gtotal_nt_[kv.first];
+                r.abundance = r.lambda * static_cast<double>(r.total_nt);
+                mass_total += r.abundance;
+                out.push_back(std::move(r));
+            }
+        }
+
         for (auto& r : out)
             r.abundance = 100.0 * r.abundance / std::max(mass_total, 1e-12);
         std::sort(out.begin(), out.end(),

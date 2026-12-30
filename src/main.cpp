@@ -70,6 +70,7 @@ static int run_cli(int argc, char** argv) {
         double min_naive = msk::DET_MIN_NAIVE;
         double min_afrac = msk::DET_MIN_AFRAC;
         int min_clearwins = 50;
+        bool variants = true;
         for (int i = 2; i < argc; ++i) {
             if (!std::strcmp(argv[i], "-d") && i + 1 < argc) dir = argv[++i];
             else if (!std::strcmp(argv[i], "-r") && i + 1 < argc) reads = argv[++i];
@@ -82,6 +83,7 @@ static int run_cli(int argc, char** argv) {
                 min_afrac = std::atof(argv[++i]);
             else if (!std::strcmp(argv[i], "--min-clearwins") && i + 1 < argc)
                 min_clearwins = std::atoi(argv[++i]);
+            else if (!std::strcmp(argv[i], "--no-variants")) variants = false;
             else if (!std::strcmp(argv[i], "--assign") && i + 1 < argc)
                 assign = argv[++i];
             else if (!std::strcmp(argv[i], "--genus-map") && i + 1 < argc)
@@ -100,6 +102,7 @@ static int run_cli(int argc, char** argv) {
         prof.min_naive_ = min_naive;
         prof.min_afrac_ = min_afrac;
         prof.min_clearwins_ = min_clearwins;
+        prof.variants_ = variants;
         DIR* dp = opendir(dir.c_str());
         if (!dp) { std::fprintf(stderr, "cannot open %s\n", dir.c_str()); return 1; }
         std::vector<std::string> files;

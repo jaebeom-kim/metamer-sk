@@ -1,28 +1,81 @@
-// Minimal FASTA reader (plain text).
+// Sequence reader: FASTA or FASTQ, plain or gzip (zlib gzopen handles
+// uncompressed files transparently). FASTQ assumed 4-line records.
 #pragma once
-#include <fstream>
 #include <stdexcept>
 #include <string>
+#include <zlib.h>
 
 namespace msk {
 
-// Calls fn(header, sequence) for each record.
+namespace detail {
+class GzLines {
+public:
+    explicit GzLines(const std::string& path) {
+        f_ = gzopen(path.c_str(), "rb");
+        if (!f_) throw std::runtime_error("cannot open " + path);
+        gzbuffer(f_, 1 << 20);
+    }
+    ~GzLines() { if (f_) gzclose(f_); }
+    GzLines(const GzLines&) = delete;
+    GzLines& operator=(const GzLines&) = delete;
+
+    bool next(std::string& line) {
+        line.clear();
+        char buf[1 << 16];
+        bool got = false;
+        while (gzgets(f_, buf, sizeof buf)) {
+            got = true;
+            line += buf;
+            if (!line.empty() && line.back() == '\n') {
+                line.pop_back();
+                break;
+            }
+        }
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        return got;
+    }
+
+private:
+    gzFile f_ = nullptr;
+};
+}  // namespace detail
+
+// Calls fn(header, sequence) for each record of a FASTA/FASTQ(.gz) file.
 template <typename Fn>
 void read_fasta(const std::string& path, Fn&& fn) {
-    std::ifstream in(path);
-    if (!in) throw std::runtime_error("cannot open " + path);
-    std::string line, name, seq;
-    while (std::getline(in, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
+    detail::GzLines in(path);
+    std::string line;
+    if (!in.next(line)) return;
+    if (!line.empty() && line[0] == '@') {
+        // FASTQ: 4-line records
+        std::string name, seq, plus, qual;
+        while (true) {
+            name = line.substr(1);
+            if (!in.next(seq)) break;
+            if (!in.next(plus) || !in.next(qual))
+                throw std::runtime_error("truncated FASTQ record in " + path);
+            fn(name, seq);
+            if (!in.next(line)) break;
+            if (line.empty()) break;
+            if (line[0] != '@')
+                throw std::runtime_error("malformed FASTQ in " + path);
+        }
+        return;
+    }
+    // FASTA (multi-line sequences)
+    std::string name, seq;
+    bool have = false;
+    do {
         if (!line.empty() && line[0] == '>') {
-            if (!name.empty()) fn(name, seq);
+            if (have) fn(name, seq);
             name = line.substr(1);
             seq.clear();
-        } else {
+            have = true;
+        } else if (have) {
             seq += line;
         }
-    }
-    if (!name.empty()) fn(name, seq);
+    } while (in.next(line));
+    if (have) fn(name, seq);
 }
 
 }  // namespace msk
