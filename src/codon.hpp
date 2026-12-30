@@ -1,0 +1,75 @@
+// Codon tables for the metamer-sk pinned configuration (M15-9):
+// standard genetic code reduced to 15 amino-acid groups + stop (16 symbols,
+// 4 bits/residue). Semantics identical to the validated Python prototype
+// (src/metamer.py in the parent repo): groups QE, IV, ML, FYW; stop = X;
+// all other amino acids keep their own group.
+#pragma once
+#include <array>
+#include <cstdint>
+#include <string>
+
+namespace msk {
+
+// 2-bit nucleotide codes; numeric order == lexicographic order (A<C<G<T),
+// so packed-backing comparisons reproduce string comparisons.
+inline int nt2code(char c) {
+    switch (c) {
+        case 'A': case 'a': return 0;
+        case 'C': case 'c': return 1;
+        case 'G': case 'g': return 2;
+        case 'T': case 't': return 3;
+        default: return -1;
+    }
+}
+inline char code2nt(int x) { return "ACGT"[x & 3]; }
+
+// Reduced 16-symbol alphabet, sorted (matches the Python prototype's order):
+// A C D E F G H I K L N P R S T X  ->  codes 0..15
+inline const std::string& symbols() {
+    static const std::string s = "ACDEFGHIKLNPRSTX";
+    return s;
+}
+
+namespace detail {
+// Standard genetic code over codon index (b1*16 + b2*4 + b3 with T,C,A,G
+// ordering as in the classic table string).
+inline const char* aa64() {
+    return "FFLLSSSSYY**CC*W"
+           "LLLLPPPPHHQQRRRR"
+           "IIIMTTTTNNKKSSRR"
+           "VVVVAAAADDEEGGGG";
+}
+inline char reduce(char aa) {
+    switch (aa) {
+        case 'Q': case 'E': return 'E';
+        case 'I': case 'V': return 'I';
+        case 'M': case 'L': return 'L';
+        case 'F': case 'Y': case 'W': return 'F';
+        case '*': return 'X';
+        default: return aa;
+    }
+}
+}  // namespace detail
+
+// codon (packed 6-bit ACGT order: b1<<4 | b2<<2 | b3) -> 4-bit group code
+inline const std::array<int8_t, 64>& codon2group() {
+    static const std::array<int8_t, 64> table = [] {
+        std::array<int8_t, 64> t{};
+        const std::string tcag = "TCAG";
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j)
+                for (int k = 0; k < 4; ++k) {
+                    char aa = detail::aa64()[16 * i + 4 * j + k];
+                    char g = detail::reduce(aa);
+                    int b1 = nt2code(tcag[i]);
+                    int b2 = nt2code(tcag[j]);
+                    int b3 = nt2code(tcag[k]);
+                    t[(b1 << 4) | (b2 << 2) | b3] =
+                        static_cast<int8_t>(symbols().find(g));
+                }
+        return t;
+    }();
+    return table;
+}
+
+}  // namespace msk
