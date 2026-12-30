@@ -76,8 +76,15 @@ profiler within FracMinHash sampling error (hashes differ by design).
 Runtime: DB build 60 s for 3,274 genomes on 8 cores (Python: ~2.5 h);
 profiling 23 s single-threaded (Python: ~2.5 min).
 
+Additional profile options: `--genus-map <tsv>` (genome→genus; enables
+genus-level aggregated detections when no single congener is resolvable —
+`level` column distinguishes `genome` vs `genus` rows), `--assign em`,
+`--no-err-correction`, `--min-assigned`, `--min-ani`. Reference DB
+construction handles translation-table-4 lineages upstream
+(`../src/prodigal_table_select_pyro.py`); read-error contamination is
+corrected via multiplicity stratification (REPORT.md Pushes O/P/R/S).
+
 ## Not yet implemented
 
-- Multi-threading; single-file sketch DB container; translation-table 4
-  handling (see `../notes/translation-table-issue.md`); read-side
-  error-contamination correction (`../notes/hamming-error-correction.md`).
+- Multi-threading; single-file sketch DB container; nearest-sibling ANI
+  column for genus-level rows.

@@ -19,6 +19,8 @@ static int usage() {
         "  metamer-sk profile -d <sketch_dir> -r <reads.fasta>\n"
         "     [--assign wta|em]     key assignment: winner-take-all (default) or\n"
         "                           EM soft responsibilities\n"
+        "     [--genus-map <tsv>]   genome<TAB>genus map; enables genus-level\n"
+        "                           aggregated detections (level column)\n"
         "     [--min-assigned N] [--min-ani A] [--no-err-correction]\n");
     return 1;
 }
@@ -47,7 +49,7 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "profile") {
-        std::string dir, reads, assign = "wta";
+        std::string dir, reads, assign = "wta", genus_map;
         bool err_correct = true;
         int min_assigned = msk::DET_MIN_ASSIGNED;
         double min_naive = msk::DET_MIN_NAIVE;
@@ -61,6 +63,8 @@ int main(int argc, char** argv) {
                 min_naive = std::atof(argv[++i]);
             else if (!std::strcmp(argv[i], "--assign") && i + 1 < argc)
                 assign = argv[++i];
+            else if (!std::strcmp(argv[i], "--genus-map") && i + 1 < argc)
+                genus_map = argv[++i];
             else return usage();
         }
         if (dir.empty() || reads.empty()) return usage();
@@ -84,21 +88,23 @@ int main(int argc, char** argv) {
             prof.add_genome(fn.substr(0, fn.size() - 4),
                             msk::Sketch::load(dir + "/" + fn));
         prof.finalize();
+        if (!genus_map.empty()) prof.load_genus_map(genus_map);
         std::fprintf(stderr, "DB: %zu genomes, %zu entries, %zu distinct keys\n",
                      prof.names_.size(), prof.ekey_.size(), prof.ukey_.size());
         auto results = prof.run(reads);
         std::fprintf(stderr, "error-contamination delta (per-site): %.6f%s\n",
                      prof.delta_estimated_,
                      err_correct ? "" : " (correction disabled)");
-        std::printf("genome\tsketch\tmatched\tassigned\tcont\tlambda\tcorr_cont\t"
-                    "match_div\tmatch_div_raw\terr_delta\tnaive_ani\tcal_ani\t"
-                    "est_ani\tci90_lo\tci90_hi\tseq_abundance_pct\n");
+        std::printf("genome\tlevel\tsketch\tmatched\tassigned\tcont\tlambda\t"
+                    "corr_cont\tmatch_div\tmatch_div_raw\terr_delta\tnaive_ani\t"
+                    "cal_ani\test_ani\tci90_lo\tci90_hi\tseq_abundance_pct\n");
         for (const auto& r : results)
-            std::printf("%s\t%zu\t%d\t%d\t%.5f\t%.4f\t%.5f\t%.6f\t%.6f\t%.6f\t"
-                        "%.3f\t%.3f\t%.3f\t%.2f\t%.2f\t%.4f\n",
-                        r.name.c_str(), r.sketch, r.matched, r.assigned, r.cont,
-                        r.lambda, r.corr_cont, r.div, r.div_raw, r.delta,
-                        r.naive, r.cal, r.est, r.ci_lo, r.ci_hi, r.abundance);
+            std::printf("%s\t%s\t%zu\t%d\t%d\t%.5f\t%.4f\t%.5f\t%.6f\t%.6f\t"
+                        "%.6f\t%.3f\t%.3f\t%.3f\t%.2f\t%.2f\t%.4f\n",
+                        r.name.c_str(), r.level.c_str(), r.sketch, r.matched,
+                        r.assigned, r.cont, r.lambda, r.corr_cont, r.div,
+                        r.div_raw, r.delta, r.naive, r.cal, r.est, r.ci_lo,
+                        r.ci_hi, r.abundance);
         return 0;
     }
 

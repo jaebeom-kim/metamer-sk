@@ -15,6 +15,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "fasta.hpp"
 #include "sketch.hpp"
@@ -52,6 +53,7 @@ inline CiRow ci_lookup(double est, int assigned) {
 
 struct GenomeResult {
     std::string name;
+    std::string level = "genome";  // "genome" or "genus" (aggregated)
     size_t sketch = 0;
     int matched = 0, assigned = 0;
     double cont = 0, lambda = NAN, corr_cont = NAN;
@@ -69,6 +71,25 @@ public:
     int min_assigned_ = DET_MIN_ASSIGNED;
     double min_naive_ = DET_MIN_NAIVE;
     mutable double delta_estimated_ = 0;
+    std::vector<std::string> genus_;  // parallel to names_; "" = unknown
+
+    // Load "genome<TAB>genus" map; call after all add_genome()s.
+    void load_genus_map(const std::string& path) {
+        std::unordered_map<std::string, std::string> m;
+        std::ifstream in(path);
+        if (!in) throw std::runtime_error("cannot open " + path);
+        std::string line;
+        while (std::getline(in, line)) {
+            auto tab = line.find('\t');
+            if (tab != std::string::npos)
+                m[line.substr(0, tab)] = line.substr(tab + 1);
+        }
+        genus_.assign(names_.size(), "");
+        for (size_t g = 0; g < names_.size(); ++g) {
+            auto it = m.find(names_[g]);
+            if (it != m.end()) genus_[g] = it->second;
+        }
+    }
     std::vector<std::string> names_;
     std::vector<uint64_t> gtotal_nt_;
     std::vector<size_t> gsketch_;
@@ -276,35 +297,41 @@ public:
         double delta = (dden > 0 && err_correct_) ? std::max(dnum / dden, 0.0) : 0.0;
         delta_estimated_ = delta;
 
-        std::vector<GenomeResult> out;
-        double mass_total = 0;
-        for (size_t g = 0; g < ng; ++g) {
-            if (assigned[g] < min_assigned_) continue;
-            if (assigned[g] / std::max(matched[g], 1) < DET_MIN_AFRAC) continue;
-            GenomeResult r;
-            r.name = names_[g];
-            r.sketch = gsketch_[g];
-            r.matched = matched[g];
-            r.assigned = static_cast<int>(assigned[g] + 0.5);
-            r.total_nt = gtotal_nt_[g];
-            r.cont = static_cast<double>(matched[g]) / gsketch_[g];
-            const double sites = assigned[g] * 3.0 * k_;
-            r.div_raw = (hamsum_m1[g] + hamsum_m2p[g]) / sites;
-            double ham_corr = hamsum_m2p[g]
-                + std::max(hamsum_m1[g] - delta * nm1[g] * 3.0 * k_, 0.0);
+        // shared result math over pooled raw statistics
+        struct Pool {
+            double assigned = 0, nm1 = 0, nm2p = 0, hm1 = 0, hm2p = 0,
+                   n1 = 0, n2 = 0;
+            int matched = 0;
+            size_t sketch = 0;
+            uint64_t total_nt = 0;
+        };
+        auto make_result = [&](const Pool& p, const std::string& name,
+                               const std::string& level) -> GenomeResult {
+            GenomeResult r;  // r.cal NaN marks rejection
+            r.name = name;
+            r.level = level;
+            r.sketch = p.sketch;
+            r.matched = p.matched;
+            r.assigned = static_cast<int>(p.assigned + 0.5);
+            r.total_nt = p.total_nt;
+            r.cont = static_cast<double>(p.matched) / p.sketch;
+            const double sites = p.assigned * 3.0 * k_;
+            r.div_raw = (p.hm1 + p.hm2p) / sites;
+            double ham_corr = p.hm2p
+                + std::max(p.hm1 - delta * p.nm1 * 3.0 * k_, 0.0);
             r.div = ham_corr / sites;
             r.delta = delta;
             r.naive = 100.0 * (1.0 - r.div);
-            if (r.naive < min_naive_) continue;
-            if (n1[g] >= 5 && n2[g] >= 3)
-                r.lambda = 2.0 * n2[g] / n1[g];
-            double acont = assigned[g] / gsketch_[g];
+            if (r.naive < min_naive_) return r;
+            if (p.n1 >= 5 && p.n2 >= 3)
+                r.lambda = 2.0 * p.n2 / p.n1;
+            double acont = p.assigned / p.sketch;
             if (!std::isnan(r.lambda) && r.lambda > 0)
                 r.corr_cont = std::min(acont / (1.0 - std::exp(-r.lambda)), 1.0);
             if (!std::isnan(r.corr_cont) && r.corr_cont > 0)
                 r.cal = CAL_B0 + CAL_B1 * r.naive + CAL_B2 * r.div * r.div
                         + CAL_B3 * std::log10(r.corr_cont);
-            if (std::isnan(r.cal)) continue;  // matches Python production rule
+            if (std::isnan(r.cal)) return r;
             r.est = (!std::isnan(r.corr_cont) && r.corr_cont >= 0.8) ? r.naive : r.cal;
             CiRow ci = ci_lookup(r.est, r.assigned);
             r.ci_lo = r.est - ci.q_hi;
@@ -313,8 +340,69 @@ public:
                              ? -std::log(std::max(1.0 - r.cont, 1e-6))
                              : r.lambda;
             r.abundance = lam * static_cast<double>(r.total_nt);
+            return r;
+        };
+        auto pool_of = [&](size_t g) {
+            Pool p;
+            p.assigned = assigned[g]; p.nm1 = nm1[g]; p.nm2p = nm2p[g];
+            p.hm1 = hamsum_m1[g]; p.hm2p = hamsum_m2p[g];
+            p.n1 = n1[g]; p.n2 = n2[g];
+            p.matched = matched[g]; p.sketch = gsketch_[g];
+            p.total_nt = gtotal_nt_[g];
+            return p;
+        };
+
+        std::vector<GenomeResult> out;
+        double mass_total = 0;
+        std::vector<bool> detected(ng, false);
+        for (size_t g = 0; g < ng; ++g) {
+            if (assigned[g] < min_assigned_) continue;
+            if (assigned[g] / std::max(matched[g], 1) < DET_MIN_AFRAC) continue;
+            GenomeResult r = make_result(pool_of(g), names_[g], "genome");
+            if (std::isnan(r.cal)) continue;
+            detected[g] = true;
             mass_total += r.abundance;
             out.push_back(std::move(r));
+        }
+
+        // genus-level aggregation (Push I semantics): sub-threshold candidates
+        // in genera with no detected genome; genus sum must reach the same
+        // assigned-key threshold.
+        if (!genus_.empty()) {
+            std::unordered_map<std::string, bool> genus_detected;
+            for (size_t g = 0; g < ng; ++g)
+                if (detected[g] && !genus_[g].empty())
+                    genus_detected[genus_[g]] = true;
+            std::unordered_map<std::string, std::vector<size_t>> cands;
+            for (size_t g = 0; g < ng; ++g) {
+                if (detected[g] || genus_[g].empty()) continue;
+                if (genus_detected.count(genus_[g])) continue;
+                if (matched[g] < 20 || assigned[g] < 1) continue;
+                if (assigned[g] / std::max(matched[g], 1) < DET_MIN_AFRAC) continue;
+                double div_g = (hamsum_m1[g] + hamsum_m2p[g])
+                               / std::max(assigned[g] * 3.0 * k_, 1e-9);
+                if (100.0 * (1.0 - div_g) < min_naive_) continue;
+                cands[genus_[g]].push_back(g);
+            }
+            for (auto& kv : cands) {
+                Pool p;
+                size_t best = kv.second.front();
+                for (size_t g : kv.second) {
+                    p.assigned += assigned[g]; p.nm1 += nm1[g]; p.nm2p += nm2p[g];
+                    p.hm1 += hamsum_m1[g]; p.hm2p += hamsum_m2p[g];
+                    p.n1 += n1[g]; p.n2 += n2[g];
+                    p.matched += matched[g];
+                    p.sketch += gsketch_[g];
+                    if (assigned[g] > assigned[best]) best = g;
+                }
+                p.total_nt = gtotal_nt_[best];
+                if (p.assigned < min_assigned_) continue;
+                GenomeResult r = make_result(
+                    p, "genus:" + kv.first + "|" + names_[best], "genus");
+                if (std::isnan(r.cal)) continue;
+                mass_total += r.abundance;
+                out.push_back(std::move(r));
+            }
         }
         for (auto& r : out)
             r.abundance = 100.0 * r.abundance / std::max(mass_total, 1e-12);
