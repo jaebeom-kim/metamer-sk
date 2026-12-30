@@ -79,9 +79,18 @@ Runtime: DB build 60 s for 3,274 genomes on 8 cores (Python: ~2.5 h);
 profiling 23 s single-threaded (Python: ~2.5 min).
 
 Additional profile options: `--genus-map <tsv>` (genome→genus; enables
-genus-level aggregated detections when no single congener is resolvable —
-`level` column distinguishes `genome` vs `genus` rows), `--assign em`,
-`--no-err-correction`, `--min-assigned`, `--min-ani`. Reference DB
+genus-level aggregated detections — `level` column: `genome`/`genus`/
+`variant`), `-t N` (threaded read scan, byte-identical), `--no-variants`,
+`--no-err-correction`, `--min-assigned`, `--min-ani`, `--min-afrac`,
+`--min-clearwins`. Reads may be FASTA or FASTQ, plain or gzipped.
+Detection rule: `assigned ≥ 50 ∧ naive-ANI ≥ 75 ∧ (afrac ≥ 0.15 ∨
+clear-wins ≥ 50)` — clear wins are keys won strictly at Hamming ≤ 1, which
+rescues rare members hidden under abundant congeners (validated to 300:1).
+`est_corr` is the read-side bias-corrected ANI; 90% CIs are conformal,
+stratified by evidence path (OVERNIGHT2-REPORT.md Phases 1–2). **Variant
+rows** report hidden congeners under dominant detections from unexplained
+secondary DNA backings (Phase 3): est is an upper bound (biased high when
+the host is deeply covered), CIs intentionally NaN. Reference DB
 construction handles translation-table-4 lineages upstream
 (`../src/prodigal_table_select_pyro.py`); read-error contamination is
 corrected via multiplicity stratification (REPORT.md Pushes O/P/R/S).
