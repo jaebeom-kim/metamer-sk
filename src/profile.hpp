@@ -41,19 +41,39 @@ constexpr int DET_MIN_ASSIGNED = 50;
 constexpr double DET_MIN_AFRAC = 0.15;
 constexpr double DET_MIN_NAIVE = 75.0;
 
-// Conformal 90% CI table (results/ci_table.tsv, 19 communities, 2026-12-30).
-// Rows: est band {>=95, 85-95, <85} x assigned band {>=600, 150-600, <150}.
-// Interval = [est - q_hi, est - q_lo].
+// Read-side bias correction + conformal 90% CI (OVERNIGHT2 Phase 2;
+// results/ci2_table.tsv, 22 communities, bem, 2026-12-31).
+// est_corr = est - interp(est, BIAS_X, BIAS_Y); interval on est_corr.
+constexpr double BIAS_X[6] = {80.7, 87.8, 92.4, 95.8, 97.0, 101.0};
+constexpr double BIAS_Y[6] = {-1.18, -0.85, -0.69, 0.61, 0.0, 0.0};
+inline double bias_correct(double est) {
+    if (est <= BIAS_X[0]) return est - BIAS_Y[0];
+    for (int i = 1; i < 6; ++i)
+        if (est <= BIAS_X[i]) {
+            double f = (est - BIAS_X[i - 1]) / (BIAS_X[i] - BIAS_X[i - 1]);
+            return est - (BIAS_Y[i - 1] + f * (BIAS_Y[i] - BIAS_Y[i - 1]));
+        }
+    return est;
+}
+// Strata: evidence path {afrac, clearwins-only} x est band {>=95, 85-95, <85}
+// x assigned band {>=600, 150-600, <150}. Interval = [e - q_hi, e - q_lo].
 struct CiRow { double q_lo, q_hi; };
-constexpr CiRow CI_TABLE[3][3] = {
-    {{-1.22, 0.65}, {-1.19, 0.61}, {-1.19, 0.61}},
-    {{-3.88, -0.27}, {-5.03, -0.35}, {-5.07, -0.28}},
-    {{-6.66, 0.63}, {-4.62, 0.86}, {-7.33, 0.64}},
+constexpr CiRow CI_TABLE[2][3][3] = {
+    {  // afrac path
+        {{-0.85, 1.27}, {-0.47, 2.62}, {-0.85, 1.83}},
+        {{-1.60, 0.71}, {-2.75, 3.86}, {-3.29, 5.05}},
+        {{-5.47, 2.81}, {-5.44, 2.85}, {-7.05, 2.49}},
+    },
+    {  // clearwins-only path
+        {{-3.38, 0.07}, {-3.38, 0.07}, {-3.38, 0.07}},
+        {{-3.40, 0.07}, {-3.42, 0.08}, {-3.40, 0.07}},
+        {{-3.38, 0.07}, {-3.38, 0.07}, {-3.38, 0.07}},
+    },
 };
-inline CiRow ci_lookup(double est, int assigned) {
-    int ei = est >= 95 ? 0 : (est >= 85 ? 1 : 2);
+inline CiRow ci_lookup(double est_corr, int assigned, bool afrac_ok) {
+    int ei = est_corr >= 95 ? 0 : (est_corr >= 85 ? 1 : 2);
     int ki = assigned >= 600 ? 0 : (assigned >= 150 ? 1 : 2);
-    return CI_TABLE[ei][ki];
+    return CI_TABLE[afrac_ok ? 0 : 1][ei][ki];
 }
 
 struct GenomeResult {
@@ -63,6 +83,7 @@ struct GenomeResult {
     int matched = 0, assigned = 0, clearwins = 0;
     double cont = 0, lambda = NAN, corr_cont = NAN;
     double div = NAN, div_raw = NAN, delta = 0, naive = NAN, cal = NAN, est = NAN;
+    double est_corr = NAN;  // read-side bias-corrected estimate
     double ci_lo = NAN, ci_hi = NAN;
     double abundance = 0;  // sequence abundance (%), lambda * total_nt mass
     uint64_t total_nt = 0;
@@ -541,9 +562,12 @@ public:
                         + CAL_B3 * std::log10(r.corr_cont);
             if (std::isnan(r.cal)) return r;
             r.est = (!std::isnan(r.corr_cont) && r.corr_cont >= 0.8) ? r.naive : r.cal;
-            CiRow ci = ci_lookup(r.est, r.assigned);
-            r.ci_lo = r.est - ci.q_hi;
-            r.ci_hi = r.est - ci.q_lo;
+            r.est_corr = bias_correct(r.est);
+            bool afrac_ok = static_cast<double>(p.assigned)
+                                / std::max(p.matched, 1) >= DET_MIN_AFRAC;
+            CiRow ci = ci_lookup(r.est_corr, r.assigned, afrac_ok);
+            r.ci_lo = r.est_corr - ci.q_hi;
+            r.ci_hi = r.est_corr - ci.q_lo;
             // fallback lambda from ASSIGNED containment, not matched: matched
             // is inflated by other organisms' reads on shared keys, which
             // would give a rare genome phantom abundance.

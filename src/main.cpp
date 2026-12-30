@@ -123,15 +123,15 @@ static int run_cli(int argc, char** argv) {
                      err_correct ? "" : " (correction disabled)");
         std::printf("genome\tlevel\tsketch\tmatched\tassigned\tclearwins\tcont\t"
                     "lambda\tcorr_cont\tmatch_div\tmatch_div_raw\terr_delta\t"
-                    "naive_ani\tcal_ani\test_ani\tci90_lo\tci90_hi\t"
+                    "naive_ani\tcal_ani\test_ani\test_corr\tci90_lo\tci90_hi\t"
                     "seq_abundance_pct\n");
         for (const auto& r : results)
             std::printf("%s\t%s\t%zu\t%d\t%d\t%d\t%.5f\t%.4f\t%.5f\t%.6f\t"
-                        "%.6f\t%.6f\t%.3f\t%.3f\t%.3f\t%.2f\t%.2f\t%.4f\n",
+                        "%.6f\t%.6f\t%.3f\t%.3f\t%.3f\t%.3f\t%.2f\t%.2f\t%.4f\n",
                         r.name.c_str(), r.level.c_str(), r.sketch, r.matched,
                         r.assigned, r.clearwins, r.cont, r.lambda, r.corr_cont,
                         r.div, r.div_raw, r.delta, r.naive, r.cal, r.est,
-                        r.ci_lo, r.ci_hi, r.abundance);
+                        r.est_corr, r.ci_lo, r.ci_hi, r.abundance);
         return 0;
     }
 
