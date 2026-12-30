@@ -59,7 +59,10 @@ metamer-sk profile -d <dir of .msk> -r reads.fasta > profile.tsv
 
 Port of `../src/profile_metamers.py` + the production rules from the
 benchmark pushes: six-frame read scanning, λ̂ via ratio-of-multiplicities,
-winner-take-all key reassignment (min Hamming, tie → larger match set),
+key assignment via winner-take-all (default) or **EM soft responsibilities**
+(`--assign em`: r_ug ∝ π_g·Binom(h | 27, d_g), ~30 iterations; recommended —
+fewer false positives and better member recovery at identical speed, see
+REPORT.md Push R),
 calibrated ANI (model B, M15-9), two-regime estimator (naive Hamming ANI when
 corrected containment ≥ 0.8), pre-registered detection rule
 (assigned ≥ 50 ∧ afrac ≥ 0.15 ∧ est-ANI ≥ 75), and the conformal 90% CI

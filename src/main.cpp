@@ -16,7 +16,10 @@ static int usage() {
         "usage:\n"
         "  metamer-sk sketch -i <cds.fna> -o <out.msk> [-c <scaled=200>] [-k <9>]\n"
         "  metamer-sk compare <a.msk> <b.msk>\n"
-        "  metamer-sk profile -d <sketch_dir> -r <reads.fasta>\n");
+        "  metamer-sk profile -d <sketch_dir> -r <reads.fasta>\n"
+        "     [--assign wta|em]     key assignment: winner-take-all (default) or\n"
+        "                           EM soft responsibilities\n"
+        "     [--min-assigned N] [--min-ani A] [--no-err-correction]\n");
     return 1;
 }
 
@@ -44,7 +47,7 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "profile") {
-        std::string dir, reads;
+        std::string dir, reads, assign = "wta";
         bool err_correct = true;
         int min_assigned = msk::DET_MIN_ASSIGNED;
         double min_naive = msk::DET_MIN_NAIVE;
@@ -56,10 +59,14 @@ int main(int argc, char** argv) {
                 min_assigned = std::atoi(argv[++i]);
             else if (!std::strcmp(argv[i], "--min-ani") && i + 1 < argc)
                 min_naive = std::atof(argv[++i]);
+            else if (!std::strcmp(argv[i], "--assign") && i + 1 < argc)
+                assign = argv[++i];
             else return usage();
         }
         if (dir.empty() || reads.empty()) return usage();
+        if (assign != "wta" && assign != "em") return usage();
         msk::Profiler prof;
+        prof.use_em_ = (assign == "em");
         prof.err_correct_ = err_correct;
         prof.min_assigned_ = min_assigned;
         prof.min_naive_ = min_naive;

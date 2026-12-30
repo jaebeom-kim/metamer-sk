@@ -65,6 +65,7 @@ class Profiler {
 public:
     int k_ = 9;
     bool err_correct_ = true;
+    bool use_em_ = false;   // --assign em: soft responsibilities instead of WTA
     int min_assigned_ = DET_MIN_ASSIGNED;
     double min_naive_ = DET_MIN_NAIVE;
     mutable double delta_estimated_ = 0;
@@ -147,54 +148,126 @@ public:
             for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e)
                 ++matched[egid_[e]];
         }
-        // pass 2: winner per unique key (min ham; tie -> larger matched count)
-        std::vector<int32_t> winner(nu, -1);
-        std::vector<int> wham(nu, 0);
+        // pass 2: per-(matched key, entry) min Hamming against read backings;
+        // compact lists of matched entries
+        std::vector<size_t> mu;              // matched unique-key indices
+        std::vector<int> eham(ekey_.size(), -1);
         for (size_t u = 0; u < nu; ++u) {
             if (!mult[u]) continue;
-            int best_h = 1 << 30;
-            int32_t best_g = -1;
+            mu.push_back(u);
             for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
                 int h = 1 << 30;
                 for (int i = 0; i < rbn[u]; ++i)
                     h = std::min(h, backing_hamming(rb[u][i], eback_[e], k_));
-                uint32_t g = egid_[e];
-                if (h < best_h || (h == best_h && best_g >= 0 &&
-                                   matched[g] > matched[best_g])) {
-                    best_h = h;
-                    best_g = static_cast<int32_t>(g);
-                }
+                eham[e] = h;
             }
-            winner[u] = best_g;
-            wham[u] = best_h;
         }
-        // pass 3: assigned stats per genome, Hamming stratified by multiplicity
-        // (multiplicity-1 keys carry read-error contamination that min-Hamming
-        // cannot remove; see notes/hamming-error-correction.md)
-        std::vector<int> assigned(ng, 0), n1(ng, 0), n2(ng, 0);
-        std::vector<int> nm1(ng, 0), nm2p(ng, 0);
-        std::vector<long long> hamsum_m1(ng, 0), hamsum_m2p(ng, 0);
-        for (size_t u = 0; u < nu; ++u) {
-            int32_t g = winner[u];
-            if (g < 0) continue;
-            ++assigned[g];
+
+        // assignment stage -> soft per-genome stats (WTA produces 0/1 weights)
+        // strata: multiplicity-1 vs >=2 (error correction), counts for lambda
+        std::vector<double> assigned(ng, 0), n1(ng, 0), n2(ng, 0);
+        std::vector<double> nm1(ng, 0), nm2p(ng, 0);
+        std::vector<double> hamsum_m1(ng, 0), hamsum_m2p(ng, 0);
+
+        auto accumulate = [&](size_t u, uint32_t g, double w, double h) {
+            assigned[g] += w;
             if (mult[u] == 1) {
-                ++nm1[g];
-                hamsum_m1[g] += wham[u];
-                ++n1[g];
+                nm1[g] += w;
+                hamsum_m1[g] += w * h;
+                n1[g] += w;
             } else {
-                ++nm2p[g];
-                hamsum_m2p[g] += wham[u];
-                if (mult[u] == 2) ++n2[g];
+                nm2p[g] += w;
+                hamsum_m2p[g] += w * h;
+                if (mult[u] == 2) n2[g] += w;
             }
+        };
+
+        if (!use_em_) {
+            // winner-take-all: min ham; tie -> larger matched count
+            for (size_t u : mu) {
+                int best_h = 1 << 30;
+                int32_t best_g = -1;
+                for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
+                    int h = eham[e];
+                    uint32_t g = egid_[e];
+                    if (h < best_h || (h == best_h && best_g >= 0 &&
+                                       matched[g] > matched[best_g])) {
+                        best_h = h;
+                        best_g = static_cast<int32_t>(g);
+                    }
+                }
+                if (best_g >= 0) accumulate(u, best_g, 1.0, best_h);
+            }
+        } else {
+            // EM soft assignment: r_ug ∝ pi_g * Binom(h_ug | 3k, d_g).
+            // pi = genome key-mass share; d = per-site divergence.
+            const double SITES = 3.0 * k_;
+            std::vector<double> pi(ng, 0), dvg(ng, 0.02), hsum(ng, 0), cnt(ng, 0);
+            for (size_t u : mu)
+                for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
+                    pi[egid_[e]] += 1;
+                    hsum[egid_[e]] += eham[e];
+                    cnt[egid_[e]] += 1;
+                }
+            double tot = 0;
+            for (size_t g = 0; g < ng; ++g) tot += pi[g];
+            for (size_t g = 0; g < ng; ++g) {
+                pi[g] = std::max(pi[g] / tot, 1e-12);
+                if (cnt[g] > 0)
+                    dvg[g] = std::min(std::max(hsum[g] / (cnt[g] * SITES), 1e-4), 0.4);
+            }
+            std::vector<double> resp(ekey_.size(), 0.0);
+            for (int iter = 0; iter < 30; ++iter) {
+                // E-step
+                std::vector<double> npi(ng, 0), nh(ng, 0), nw(ng, 0);
+                for (size_t u : mu) {
+                    double zmax = -1e300;
+                    for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
+                        uint32_t g = egid_[e];
+                        double h = eham[e];
+                        double z = std::log(pi[g]) + h * std::log(dvg[g])
+                                   + (SITES - h) * std::log1p(-dvg[g]);
+                        resp[e] = z;
+                        zmax = std::max(zmax, z);
+                    }
+                    double zsum = 0;
+                    for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
+                        resp[e] = std::exp(resp[e] - zmax);
+                        zsum += resp[e];
+                    }
+                    for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
+                        double r = resp[e] / zsum;
+                        resp[e] = r;
+                        uint32_t g = egid_[e];
+                        npi[g] += r;
+                        nh[g] += r * eham[e];
+                        nw[g] += r;
+                    }
+                }
+                // M-step
+                double dmax = 0, ntot = 0;
+                for (size_t g = 0; g < ng; ++g) ntot += npi[g];
+                for (size_t g = 0; g < ng; ++g) {
+                    double p = std::max(npi[g] / std::max(ntot, 1e-12), 1e-12);
+                    dmax = std::max(dmax, std::fabs(p - pi[g]));
+                    pi[g] = p;
+                    if (nw[g] > 1e-9)
+                        dvg[g] = std::min(std::max(nh[g] / (nw[g] * SITES), 1e-4), 0.4);
+                }
+                if (dmax < 1e-7) break;
+            }
+            for (size_t u : mu)
+                for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e)
+                    if (resp[e] > 1e-6)
+                        accumulate(u, egid_[e], resp[e], eham[e]);
         }
         // sample-level contamination delta: pooled per-site divergence gap
         // between the strata on genomes well-covered in both
         double dnum = 0, dden = 0;
         for (size_t g = 0; g < ng; ++g) {
             if (nm1[g] >= 100 && nm2p[g] >= 100) {
-                double d1 = static_cast<double>(hamsum_m1[g]) / (nm1[g] * 3.0 * k_);
-                double d2 = static_cast<double>(hamsum_m2p[g]) / (nm2p[g] * 3.0 * k_);
+                double d1 = hamsum_m1[g] / (nm1[g] * 3.0 * k_);
+                double d2 = hamsum_m2p[g] / (nm2p[g] * 3.0 * k_);
                 double w = std::min(nm1[g], nm2p[g]);
                 dnum += w * (d1 - d2);
                 dden += w;
@@ -207,27 +280,25 @@ public:
         double mass_total = 0;
         for (size_t g = 0; g < ng; ++g) {
             if (assigned[g] < min_assigned_) continue;
-            if (static_cast<double>(assigned[g]) / std::max(matched[g], 1)
-                    < DET_MIN_AFRAC) continue;
+            if (assigned[g] / std::max(matched[g], 1) < DET_MIN_AFRAC) continue;
             GenomeResult r;
             r.name = names_[g];
             r.sketch = gsketch_[g];
             r.matched = matched[g];
-            r.assigned = assigned[g];
+            r.assigned = static_cast<int>(assigned[g] + 0.5);
             r.total_nt = gtotal_nt_[g];
             r.cont = static_cast<double>(matched[g]) / gsketch_[g];
             const double sites = assigned[g] * 3.0 * k_;
-            r.div_raw = static_cast<double>(hamsum_m1[g] + hamsum_m2p[g]) / sites;
-            double ham_corr = static_cast<double>(hamsum_m2p[g])
-                + std::max(static_cast<double>(hamsum_m1[g])
-                           - delta * nm1[g] * 3.0 * k_, 0.0);
+            r.div_raw = (hamsum_m1[g] + hamsum_m2p[g]) / sites;
+            double ham_corr = hamsum_m2p[g]
+                + std::max(hamsum_m1[g] - delta * nm1[g] * 3.0 * k_, 0.0);
             r.div = ham_corr / sites;
             r.delta = delta;
             r.naive = 100.0 * (1.0 - r.div);
             if (r.naive < min_naive_) continue;
             if (n1[g] >= 5 && n2[g] >= 3)
                 r.lambda = 2.0 * n2[g] / n1[g];
-            double acont = static_cast<double>(assigned[g]) / gsketch_[g];
+            double acont = assigned[g] / gsketch_[g];
             if (!std::isnan(r.lambda) && r.lambda > 0)
                 r.corr_cont = std::min(acont / (1.0 - std::exp(-r.lambda)), 1.0);
             if (!std::isnan(r.corr_cont) && r.corr_cont > 0)
