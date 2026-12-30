@@ -87,7 +87,13 @@ Detection rule: `assigned ≥ 50 ∧ naive-ANI ≥ 75 ∧ (afrac ≥ 0.15 ∨
 clear-wins ≥ 50)` — clear wins are keys won strictly at Hamming ≤ 1, which
 rescues rare members hidden under abundant congeners (validated to 300:1).
 `est_corr` is the read-side bias-corrected ANI; 90% CIs are conformal,
-stratified by evidence path (OVERNIGHT2-REPORT.md Phases 1–2). **Variant
+stratified by evidence path (OVERNIGHT2-REPORT.md Phases 1–2).
+`corr_cont` doubles as a gene-content readout (validated ±0.06): high ANI
+with low corr_cont means the organism lacks part of the reference's gene
+content (reduced genome / contamination), not that it is diverged.
+`--frame-filter N` (opt-in) skips read frames with >N stop codons for ~2×
+speed at a small accuracy cost — see OVERNIGHT2-REPORT.md Phase 5 before
+enabling. **Variant
 rows** report hidden congeners under dominant detections from unexplained
 secondary DNA backings (Phase 3): est is an upper bound (biased high when
 the host is deeply covered), CIs intentionally NaN. Reference DB
