@@ -46,15 +46,23 @@ int main(int argc, char** argv) {
     if (cmd == "profile") {
         std::string dir, reads;
         bool err_correct = true;
+        int min_assigned = msk::DET_MIN_ASSIGNED;
+        double min_naive = msk::DET_MIN_NAIVE;
         for (int i = 2; i < argc; ++i) {
             if (!std::strcmp(argv[i], "-d") && i + 1 < argc) dir = argv[++i];
             else if (!std::strcmp(argv[i], "-r") && i + 1 < argc) reads = argv[++i];
             else if (!std::strcmp(argv[i], "--no-err-correction")) err_correct = false;
+            else if (!std::strcmp(argv[i], "--min-assigned") && i + 1 < argc)
+                min_assigned = std::atoi(argv[++i]);
+            else if (!std::strcmp(argv[i], "--min-ani") && i + 1 < argc)
+                min_naive = std::atof(argv[++i]);
             else return usage();
         }
         if (dir.empty() || reads.empty()) return usage();
         msk::Profiler prof;
         prof.err_correct_ = err_correct;
+        prof.min_assigned_ = min_assigned;
+        prof.min_naive_ = min_naive;
         DIR* dp = opendir(dir.c_str());
         if (!dp) { std::fprintf(stderr, "cannot open %s\n", dir.c_str()); return 1; }
         std::vector<std::string> files;

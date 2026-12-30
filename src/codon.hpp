@@ -52,6 +52,13 @@ inline char reduce(char aa) {
 }  // namespace detail
 
 // codon (packed 6-bit ACGT order: b1<<4 | b2<<2 | b3) -> 4-bit group code
+//
+// Optional TGA_AS_TRP build: map TGA to the Trp group (FYW) everywhere
+// instead of the stop group. Rationale: table-4 lineages (Mollicutes) read
+// TGA as Trp, but the sample side cannot know a reference's table; mapping
+// TGA consistently on both sides restores read/reference key agreement for
+// table-4 genomes at the cost of terminal-stop semantics for standard-code
+// genomes (one codon per gene). See ../notes/translation-table-issue.md.
 inline const std::array<int8_t, 64>& codon2group() {
     static const std::array<int8_t, 64> table = [] {
         std::array<int8_t, 64> t{};
@@ -67,6 +74,10 @@ inline const std::array<int8_t, 64>& codon2group() {
                     t[(b1 << 4) | (b2 << 2) | b3] =
                         static_cast<int8_t>(symbols().find(g));
                 }
+#ifdef TGA_AS_TRP
+        t[(nt2code('T') << 4) | (nt2code('G') << 2) | nt2code('A')] =
+            static_cast<int8_t>(symbols().find('F'));
+#endif
         return t;
     }();
     return table;

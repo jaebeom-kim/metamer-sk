@@ -65,6 +65,8 @@ class Profiler {
 public:
     int k_ = 9;
     bool err_correct_ = true;
+    int min_assigned_ = DET_MIN_ASSIGNED;
+    double min_naive_ = DET_MIN_NAIVE;
     mutable double delta_estimated_ = 0;
     std::vector<std::string> names_;
     std::vector<uint64_t> gtotal_nt_;
@@ -204,7 +206,7 @@ public:
         std::vector<GenomeResult> out;
         double mass_total = 0;
         for (size_t g = 0; g < ng; ++g) {
-            if (assigned[g] < DET_MIN_ASSIGNED) continue;
+            if (assigned[g] < min_assigned_) continue;
             if (static_cast<double>(assigned[g]) / std::max(matched[g], 1)
                     < DET_MIN_AFRAC) continue;
             GenomeResult r;
@@ -222,7 +224,7 @@ public:
             r.div = ham_corr / sites;
             r.delta = delta;
             r.naive = 100.0 * (1.0 - r.div);
-            if (r.naive < DET_MIN_NAIVE) continue;
+            if (r.naive < min_naive_) continue;
             if (n1[g] >= 5 && n2[g] >= 3)
                 r.lambda = 2.0 * n2[g] / n1[g];
             double acont = static_cast<double>(assigned[g]) / gsketch_[g];
