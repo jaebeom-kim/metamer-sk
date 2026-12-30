@@ -68,7 +68,7 @@ inline int backing_hamming(uint64_t a, uint64_t b, int k) {
     uint64_t x = a ^ b;
     uint64_t lo = (x | (x >> 1)) & 0x5555555555555555ULL;  // low bit per nt slot
     const uint64_t mask = (k * 6 < 64) ? ((1ULL << (6 * k)) - 1) : ~0ULL;
-    return __builtin_popcountll(lo & mask & 0x5555555555555555ULL);
+    return __builtin_popcountll(lo & mask);
 }
 
 // Per-codon-position Hamming: position p in {0,1,2} (1st..3rd codon base).

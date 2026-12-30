@@ -3,15 +3,20 @@
 // conformal CI table from Push M baked in.
 //
 // Pipeline: load all genome sketches -> flat (key, genome, backing) index;
-// stream six-frame read metamers, count multiplicities + up to 3 distinct
-// backings for keys present in the DB; per genome: matched keys, min-Hamming;
-// winner-take-all key reassignment (min Hamming, tie -> genome with more
-// matched keys); assigned-key stats -> lambda-hat (ratio of multiplicities),
+// stream six-frame read metamers, recording per matched key a count-weighted
+// multiset of all distinct read backings; assign evidence to genomes by one
+// of four modes (WTA = whole key to min-Hamming genome; EM = soft key
+// responsibilities; BACKING = each DNA variant hard-routed to its best
+// genome; BEM = EM at the backing level, recommended); per-genome soft
+// stats -> lambda-hat (ratio of multiplicities, mean-multiplicity fallback
+// at high coverage), read-error correction via multiplicity stratification,
 // coverage-corrected containment, calibrated ANI (model B, M15-9),
-// two-regime rule, detection rule, conformal 90% CI.
+// two-regime rule, detection rule (+ optional genus-level aggregation),
+// conformal 90% CI.
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <array>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -67,7 +72,7 @@ class Profiler {
 public:
     int k_ = 9;
     bool err_correct_ = true;
-    enum class Assign { WTA, EM, BACKING };
+    enum class Assign { WTA, EM, BACKING, BEM };
     Assign assign_ = Assign::WTA;
     int min_assigned_ = DET_MIN_ASSIGNED;
     double min_naive_ = DET_MIN_NAIVE;
@@ -102,9 +107,13 @@ public:
     std::vector<uint64_t> ukey_;
     std::vector<uint32_t> uoff_;
 
+    uint64_t scaled_ = 0;
+
     void add_genome(const std::string& name, const Sketch& s) {
-        if (names_.empty()) k_ = s.k;
+        if (names_.empty()) { k_ = s.k; scaled_ = s.scaled; }
         else if (s.k != k_) throw std::runtime_error("k mismatch in DB");
+        else if (s.scaled != scaled_)
+            throw std::runtime_error("scaled mismatch in DB: " + name);
         uint32_t gid = static_cast<uint32_t>(names_.size());
         names_.push_back(name);
         gtotal_nt_.push_back(s.total_nt);
@@ -270,13 +279,131 @@ public:
                     }
                     if (best_g < 0) continue;
                     auto& slot = got[best_g];
+                    bool first_insert = (slot.first == 0);
                     slot.first += p.second;
-                    slot.second = slot.first == p.second
-                                      ? best_h
-                                      : std::min(slot.second, best_h);
+                    slot.second = first_insert ? best_h
+                                               : std::min(slot.second, best_h);
                 }
                 for (const auto& kv : got)
                     accumulate_m(kv.first, 1.0, kv.second.second, kv.second.first);
+            }
+        } else if (assign_ == Assign::BEM) {
+            // Backing-level EM: observation unit = one distinct read backing
+            // (with its copy count) of one key. Soft responsibilities
+            // r ∝ pi_g * Binom(h(backing, ref_g) | 3k, d_g), so different DNA
+            // versions of the same key can flow to different genomes. No
+            // error-fold guard: an error backing is pulled to its true source
+            // by the likelihood itself.
+            const double SITES = 3.0 * k_;
+            // flatten observations: for each (key, backing) x entry, cache h
+            struct Obs { uint32_t u, count; uint32_t e_begin, e_end; };
+            std::vector<Obs> obs;
+            std::vector<int> oham;        // h per (obs, entry), flattened
+            std::vector<uint32_t> oent;   // entry index per (obs, entry)
+            for (size_t u : mu) {
+                const auto& v = backings.at(static_cast<uint32_t>(u));
+                for (const auto& p : v) {
+                    Obs o;
+                    o.u = static_cast<uint32_t>(u);
+                    o.count = p.second;
+                    o.e_begin = static_cast<uint32_t>(oent.size());
+                    for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
+                        oent.push_back(e);
+                        oham.push_back(backing_hamming(p.first, eback_[e], k_));
+                    }
+                    o.e_end = static_cast<uint32_t>(oent.size());
+                    obs.push_back(o);
+                }
+            }
+            // init pi from matched key counts, d from per-genome mean min-ham
+            std::vector<double> pi(ng, 0), dvg(ng, 0.02), hsum(ng, 0), hcnt(ng, 0);
+            for (size_t u : mu)
+                for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
+                    pi[egid_[e]] += 1;
+                    hsum[egid_[e]] += eham[e];
+                    hcnt[egid_[e]] += 1;
+                }
+            double tot = 0;
+            for (size_t g = 0; g < ng; ++g) tot += pi[g];
+            for (size_t g = 0; g < ng; ++g) {
+                pi[g] = std::max(pi[g] / tot, 1e-12);
+                if (hcnt[g] > 0)
+                    dvg[g] = std::min(std::max(hsum[g] / (hcnt[g] * SITES), 1e-4), 0.4);
+            }
+            std::vector<double> resp(oent.size(), 0.0);
+            auto e_step = [&]() {
+                for (const Obs& o : obs) {
+                    double zmax = -1e300;
+                    for (uint32_t i = o.e_begin; i < o.e_end; ++i) {
+                        uint32_t g = egid_[oent[i]];
+                        double h = oham[i];
+                        double z = std::log(pi[g]) + h * std::log(dvg[g])
+                                   + (SITES - h) * std::log1p(-dvg[g]);
+                        resp[i] = z;
+                        zmax = std::max(zmax, z);
+                    }
+                    double zsum = 0;
+                    for (uint32_t i = o.e_begin; i < o.e_end; ++i) {
+                        resp[i] = std::exp(resp[i] - zmax);
+                        zsum += resp[i];
+                    }
+                    for (uint32_t i = o.e_begin; i < o.e_end; ++i)
+                        resp[i] /= zsum;
+                }
+            };
+            for (int iter = 0; iter < 30; ++iter) {
+                e_step();
+                std::vector<double> npi(ng, 0), nh(ng, 0), nw(ng, 0);
+                for (const Obs& o : obs)
+                    for (uint32_t i = o.e_begin; i < o.e_end; ++i) {
+                        uint32_t g = egid_[oent[i]];
+                        double w = o.count * resp[i];
+                        npi[g] += w;
+                        nh[g] += w * oham[i];
+                        nw[g] += w;
+                    }
+                double dmax = 0, ntot = 0;
+                for (size_t g = 0; g < ng; ++g) ntot += npi[g];
+                for (size_t g = 0; g < ng; ++g) {
+                    double p = std::max(npi[g] / std::max(ntot, 1e-12), 1e-12);
+                    dmax = std::max(dmax, std::fabs(p - pi[g]));
+                    pi[g] = p;
+                    if (nw[g] > 1e-9)
+                        dvg[g] = std::min(std::max(nh[g] / (nw[g] * SITES), 1e-4), 0.4);
+                }
+                if (dmax < 1e-7) break;
+            }
+            e_step();  // final responsibilities under converged parameters
+            // per (key, genome): soft assigned weight = fraction of the key's
+            // read copies won; multiplicity = copies won; hamming = resp-
+            // weighted mean h of the copies won.
+            std::unordered_map<uint32_t, std::array<double, 3>> acc;  // g -> {copies, cw_h, keycopies implicit}
+            size_t oi = 0;
+            for (size_t ui = 0; ui < mu.size(); ) {
+                size_t u = mu[ui];
+                acc.clear();
+                double key_copies = 0;
+                // all obs of this key are contiguous in `obs`
+                while (oi < obs.size() && obs[oi].u == u) {
+                    const Obs& o = obs[oi];
+                    key_copies += o.count;
+                    for (uint32_t i = o.e_begin; i < o.e_end; ++i) {
+                        double w = o.count * resp[i];
+                        if (w < 1e-9) continue;
+                        auto& a = acc[egid_[oent[i]]];
+                        a[0] += w;             // copies won
+                        a[1] += w * oham[i];   // copy-weighted hamming
+                    }
+                    ++oi;
+                }
+                for (const auto& kv : acc) {
+                    double copies = kv.second[0];
+                    if (copies < 1e-6 || key_copies <= 0) continue;
+                    double wkey = copies / key_copies;      // soft assigned key
+                    double hmean = kv.second[1] / copies;
+                    accumulate_m(kv.first, wkey, hmean, copies);
+                }
+                ++ui;
             }
         } else {
             // EM soft assignment: r_ug ∝ pi_g * Binom(h_ug | 3k, d_g).
@@ -297,9 +424,7 @@ public:
                     dvg[g] = std::min(std::max(hsum[g] / (cnt[g] * SITES), 1e-4), 0.4);
             }
             std::vector<double> resp(ekey_.size(), 0.0);
-            for (int iter = 0; iter < 30; ++iter) {
-                // E-step
-                std::vector<double> npi(ng, 0), nh(ng, 0), nw(ng, 0);
+            auto e_step = [&]() {
                 for (size_t u : mu) {
                     double zmax = -1e300;
                     for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
@@ -315,15 +440,20 @@ public:
                         resp[e] = std::exp(resp[e] - zmax);
                         zsum += resp[e];
                     }
-                    for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
-                        double r = resp[e] / zsum;
-                        resp[e] = r;
-                        uint32_t g = egid_[e];
-                        npi[g] += r;
-                        nh[g] += r * eham[e];
-                        nw[g] += r;
-                    }
+                    for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e)
+                        resp[e] /= zsum;
                 }
+            };
+            for (int iter = 0; iter < 30; ++iter) {
+                e_step();
+                std::vector<double> npi(ng, 0), nh(ng, 0), nw(ng, 0);
+                for (size_t u : mu)
+                    for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
+                        uint32_t g = egid_[e];
+                        npi[g] += resp[e];
+                        nh[g] += resp[e] * eham[e];
+                        nw[g] += resp[e];
+                    }
                 // M-step
                 double dmax = 0, ntot = 0;
                 for (size_t g = 0; g < ng; ++g) ntot += npi[g];
@@ -336,6 +466,7 @@ public:
                 }
                 if (dmax < 1e-7) break;
             }
+            e_step();  // final responsibilities under converged parameters
             for (size_t u : mu)
                 for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e)
                     if (resp[e] > 1e-6)
@@ -400,8 +531,11 @@ public:
             CiRow ci = ci_lookup(r.est, r.assigned);
             r.ci_lo = r.est - ci.q_hi;
             r.ci_hi = r.est - ci.q_lo;
+            // fallback lambda from ASSIGNED containment, not matched: matched
+            // is inflated by other organisms' reads on shared keys, which
+            // would give a rare genome phantom abundance.
             double lam = std::isnan(r.lambda)
-                             ? -std::log(std::max(1.0 - r.cont, 1e-6))
+                             ? -std::log(std::max(1.0 - acont, 1e-6))
                              : r.lambda;
             r.abundance = lam * static_cast<double>(r.total_nt);
             return r;
@@ -443,8 +577,10 @@ public:
                 if (genus_detected.count(genus_[g])) continue;
                 if (matched[g] < 20 || assigned[g] < 1) continue;
                 if (assigned[g] / std::max(matched[g], 1) < min_afrac_) continue;
-                double div_g = (hamsum_m1[g] + hamsum_m2p[g])
-                               / std::max(assigned[g] * 3.0 * k_, 1e-9);
+                // same error-corrected divergence as the genome-level path
+                double ham_c = hamsum_m2p[g]
+                    + std::max(hamsum_m1[g] - delta * nm1[g] * 3.0 * k_, 0.0);
+                double div_g = ham_c / std::max(assigned[g] * 3.0 * k_, 1e-9);
                 if (100.0 * (1.0 - div_g) < min_naive_) continue;
                 cands[genus_[g]].push_back(g);
             }

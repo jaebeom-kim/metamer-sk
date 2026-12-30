@@ -1,10 +1,11 @@
 // metamer-sk: C++ implementation of metamer FracMinHash sketching.
-// Commands:
-//   sketch  -i <cds.fna> -o <out.msk> [-c scaled=200] [-k 9]
-//   compare <a.msk> <b.msk>              (TSV row to stdout)
+// Commands: sketch (CDS fasta -> .msk), compare (two .msk -> stats TSV),
+// profile (reads vs a directory of .msk -> detections with calibrated ANI,
+// conformal CIs, and abundance). See usage() / README.md.
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
+#include <exception>
 #include <string>
 #include <vector>
 #include "profile.hpp"
@@ -17,17 +18,29 @@ static int usage() {
         "  metamer-sk sketch -i <cds.fna> -o <out.msk> [-c <scaled=200>] [-k <9>]\n"
         "  metamer-sk compare <a.msk> <b.msk>\n"
         "  metamer-sk profile -d <sketch_dir> -r <reads.fasta>\n"
-        "     [--assign wta|em|backing]\n"
+        "     [--assign wta|em|backing|bem]\n"
         "                           key assignment: winner-take-all (default),\n"
-        "                           EM soft responsibilities, or per-backing\n"
-        "                           routing (each DNA variant to its best genome)\n"
+        "                           EM per key, hard per-backing routing, or\n"
+        "                           bem = EM per backing (recommended)\n"
         "     [--genus-map <tsv>]   genome<TAB>genus map; enables genus-level\n"
         "                           aggregated detections (level column)\n"
-        "     [--min-assigned N] [--min-ani A] [--no-err-correction]\n");
+        "     [--min-assigned N] [--min-ani A] [--min-afrac F]\n"
+        "     [--no-err-correction]\n");
     return 1;
 }
 
+static int run_cli(int argc, char** argv);
+
 int main(int argc, char** argv) {
+    try {
+        return run_cli(argc, argv);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "error: %s\n", e.what());
+        return 2;
+    }
+}
+
+static int run_cli(int argc, char** argv) {
     if (argc < 2) return usage();
     const std::string cmd = argv[1];
 
@@ -77,6 +90,7 @@ int main(int argc, char** argv) {
         if (assign == "wta") prof.assign_ = msk::Profiler::Assign::WTA;
         else if (assign == "em") prof.assign_ = msk::Profiler::Assign::EM;
         else if (assign == "backing") prof.assign_ = msk::Profiler::Assign::BACKING;
+        else if (assign == "bem") prof.assign_ = msk::Profiler::Assign::BEM;
         else return usage();
         prof.err_correct_ = err_correct;
         prof.min_assigned_ = min_assigned;

@@ -59,10 +59,12 @@ metamer-sk profile -d <dir of .msk> -r reads.fasta > profile.tsv
 
 Port of `../src/profile_metamers.py` + the production rules from the
 benchmark pushes: six-frame read scanning, λ̂ via ratio-of-multiplicities,
-key assignment via winner-take-all (default) or **EM soft responsibilities**
-(`--assign em`: r_ug ∝ π_g·Binom(h | 27, d_g), ~30 iterations; recommended —
-fewer false positives and better member recovery at identical speed, see
-REPORT.md Push R),
+key assignment via `--assign wta|em|backing|bem` — winner-take-all (default),
+EM per key, hard per-backing routing, or **bem = EM per backing
+(recommended)**: each distinct DNA version of a key gets its own soft
+responsibilities, so reads from different organisms sharing an AA key can
+flow to different genomes; best rare-congener ANI and fewest false positives
+(REPORT.md Pushes R/U/V),
 calibrated ANI (model B, M15-9), two-regime estimator (naive Hamming ANI when
 corrected containment ≥ 0.8), pre-registered detection rule
 (assigned ≥ 50 ∧ afrac ≥ 0.15 ∧ est-ANI ≥ 75), and the conformal 90% CI

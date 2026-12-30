@@ -36,10 +36,11 @@ struct Sketch {
         if (!f) throw std::runtime_error("cannot write " + path);
         uint64_t hdr[5] = {MAGIC, static_cast<uint64_t>(k), scaled,
                            total_nt, keys.size()};
-        std::fwrite(hdr, 8, 5, f);
-        std::fwrite(keys.data(), 8, keys.size(), f);
-        std::fwrite(backings.data(), 8, backings.size(), f);
-        std::fclose(f);
+        bool ok = std::fwrite(hdr, 8, 5, f) == 5
+            && std::fwrite(keys.data(), 8, keys.size(), f) == keys.size()
+            && std::fwrite(backings.data(), 8, backings.size(), f) == backings.size();
+        ok = (std::fclose(f) == 0) && ok;
+        if (!ok) throw std::runtime_error("short write to " + path);
     }
 
     static Sketch load(const std::string& path) {
@@ -96,6 +97,9 @@ struct CompareResult {
 
 inline CompareResult compare(const Sketch& a, const Sketch& b) {
     if (a.k != b.k) throw std::runtime_error("k mismatch");
+    if (a.scaled != b.scaled)
+        throw std::runtime_error("scaled mismatch: sketches sampled at "
+                                 "different rates are not comparable");
     CompareResult r;
     r.n1 = a.keys.size();
     r.n2 = b.keys.size();
