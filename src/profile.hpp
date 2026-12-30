@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -111,6 +112,7 @@ public:
     double min_afrac_ = DET_MIN_AFRAC;
     int min_clearwins_ = 50;  // OR-alternative to afrac (OVERNIGHT2 Phase 1)
     bool variants_ = true;    // hidden-congener detection (OVERNIGHT2 Phase 3)
+    int threads_ = 1;         // read-scanning threads
     mutable double delta_estimated_ = 0;
     std::vector<std::string> genus_;  // parallel to names_; "" = unknown
 
@@ -198,17 +200,50 @@ public:
         std::unordered_map<uint32_t,
                            std::vector<std::pair<uint64_t, uint32_t>>> backings;
 
-        read_fasta(reads_path, [&](const std::string&, const std::string& seq) {
-            scan_sixframe(seq, k_, [&](uint64_t key, uint64_t back) {
-                long u = ufind(key);
-                if (u < 0) return;
-                ++mult[u];
-                auto& v = backings[static_cast<uint32_t>(u)];
-                for (auto& p : v)
-                    if (p.first == back) { ++p.second; return; }
-                v.emplace_back(back, 1);
+        if (threads_ <= 1) {
+            read_fasta(reads_path, [&](const std::string&, const std::string& seq) {
+                scan_sixframe(seq, k_, [&](uint64_t key, uint64_t back) {
+                    long u = ufind(key);
+                    if (u < 0) return;
+                    ++mult[u];
+                    auto& v = backings[static_cast<uint32_t>(u)];
+                    for (auto& p : v)
+                        if (p.first == back) { ++p.second; return; }
+                    v.emplace_back(back, 1);
+                });
             });
-        });
+        } else {
+            // threaded scan: shard reads round-robin; per-thread hit lists
+            // (u, backing) merged afterwards — results identical to serial.
+            std::vector<std::string> reads;
+            read_fasta(reads_path, [&](const std::string&, const std::string& s) {
+                reads.push_back(s);
+            });
+            const int T = threads_;
+            std::vector<std::vector<std::pair<uint32_t, uint64_t>>> hits(T);
+            std::vector<std::thread> pool;
+            for (int t = 0; t < T; ++t)
+                pool.emplace_back([&, t]() {
+                    auto& h = hits[t];
+                    for (size_t i = t; i < reads.size(); i += T)
+                        scan_sixframe(reads[i], k_,
+                                      [&](uint64_t key, uint64_t back) {
+                            long u = ufind(key);
+                            if (u >= 0)
+                                h.emplace_back(static_cast<uint32_t>(u), back);
+                        });
+                });
+            for (auto& th : pool) th.join();
+            for (const auto& h : hits)
+                for (const auto& [u, back] : h) {
+                    ++mult[u];
+                    auto& v = backings[u];
+                    bool found = false;
+                    for (auto& p : v)
+                        if (p.first == back) { ++p.second; found = true; break; }
+                    if (!found) v.emplace_back(back, 1);
+                }
+        }
 
         const size_t ng = names_.size();
         // pass 1: matched counts + per-(entry) min-ham cached via recompute later
