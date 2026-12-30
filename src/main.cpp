@@ -17,8 +17,10 @@ static int usage() {
         "  metamer-sk sketch -i <cds.fna> -o <out.msk> [-c <scaled=200>] [-k <9>]\n"
         "  metamer-sk compare <a.msk> <b.msk>\n"
         "  metamer-sk profile -d <sketch_dir> -r <reads.fasta>\n"
-        "     [--assign wta|em]     key assignment: winner-take-all (default) or\n"
-        "                           EM soft responsibilities\n"
+        "     [--assign wta|em|backing]\n"
+        "                           key assignment: winner-take-all (default),\n"
+        "                           EM soft responsibilities, or per-backing\n"
+        "                           routing (each DNA variant to its best genome)\n"
         "     [--genus-map <tsv>]   genome<TAB>genus map; enables genus-level\n"
         "                           aggregated detections (level column)\n"
         "     [--min-assigned N] [--min-ani A] [--no-err-correction]\n");
@@ -53,6 +55,7 @@ int main(int argc, char** argv) {
         bool err_correct = true;
         int min_assigned = msk::DET_MIN_ASSIGNED;
         double min_naive = msk::DET_MIN_NAIVE;
+        double min_afrac = msk::DET_MIN_AFRAC;
         for (int i = 2; i < argc; ++i) {
             if (!std::strcmp(argv[i], "-d") && i + 1 < argc) dir = argv[++i];
             else if (!std::strcmp(argv[i], "-r") && i + 1 < argc) reads = argv[++i];
@@ -61,6 +64,8 @@ int main(int argc, char** argv) {
                 min_assigned = std::atoi(argv[++i]);
             else if (!std::strcmp(argv[i], "--min-ani") && i + 1 < argc)
                 min_naive = std::atof(argv[++i]);
+            else if (!std::strcmp(argv[i], "--min-afrac") && i + 1 < argc)
+                min_afrac = std::atof(argv[++i]);
             else if (!std::strcmp(argv[i], "--assign") && i + 1 < argc)
                 assign = argv[++i];
             else if (!std::strcmp(argv[i], "--genus-map") && i + 1 < argc)
@@ -68,12 +73,15 @@ int main(int argc, char** argv) {
             else return usage();
         }
         if (dir.empty() || reads.empty()) return usage();
-        if (assign != "wta" && assign != "em") return usage();
         msk::Profiler prof;
-        prof.use_em_ = (assign == "em");
+        if (assign == "wta") prof.assign_ = msk::Profiler::Assign::WTA;
+        else if (assign == "em") prof.assign_ = msk::Profiler::Assign::EM;
+        else if (assign == "backing") prof.assign_ = msk::Profiler::Assign::BACKING;
+        else return usage();
         prof.err_correct_ = err_correct;
         prof.min_assigned_ = min_assigned;
         prof.min_naive_ = min_naive;
+        prof.min_afrac_ = min_afrac;
         DIR* dp = opendir(dir.c_str());
         if (!dp) { std::fprintf(stderr, "cannot open %s\n", dir.c_str()); return 1; }
         std::vector<std::string> files;

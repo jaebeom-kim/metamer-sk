@@ -67,9 +67,11 @@ class Profiler {
 public:
     int k_ = 9;
     bool err_correct_ = true;
-    bool use_em_ = false;   // --assign em: soft responsibilities instead of WTA
+    enum class Assign { WTA, EM, BACKING };
+    Assign assign_ = Assign::WTA;
     int min_assigned_ = DET_MIN_ASSIGNED;
     double min_naive_ = DET_MIN_NAIVE;
+    double min_afrac_ = DET_MIN_AFRAC;
     mutable double delta_estimated_ = 0;
     std::vector<std::string> genus_;  // parallel to names_; "" = unknown
 
@@ -195,21 +197,27 @@ public:
         std::vector<double> nm1(ng, 0), nm2p(ng, 0), multsum(ng, 0);
         std::vector<double> hamsum_m1(ng, 0), hamsum_m2p(ng, 0);
 
-        auto accumulate = [&](size_t u, uint32_t g, double w, double h) {
+        // w = assigned-key weight; h = Hamming; m = multiplicity backing the
+        // (key, genome) contribution — key-level for WTA/EM, per-genome routed
+        // counts for BACKING mode.
+        auto accumulate_m = [&](uint32_t g, double w, double h, double m) {
             assigned[g] += w;
-            multsum[g] += w * mult[u];
-            if (mult[u] == 1) {
+            multsum[g] += w * m;
+            if (m < 1.5) {
                 nm1[g] += w;
                 hamsum_m1[g] += w * h;
                 n1[g] += w;
             } else {
                 nm2p[g] += w;
                 hamsum_m2p[g] += w * h;
-                if (mult[u] == 2) n2[g] += w;
+                if (m < 2.5) n2[g] += w;
             }
         };
+        auto accumulate = [&](size_t u, uint32_t g, double w, double h) {
+            accumulate_m(g, w, h, mult[u]);
+        };
 
-        if (!use_em_) {
+        if (assign_ == Assign::WTA) {
             // winner-take-all: min ham; tie -> larger matched count
             for (size_t u : mu) {
                 int best_h = 1 << 30;
@@ -224,6 +232,51 @@ public:
                     }
                 }
                 if (best_g >= 0) accumulate(u, best_g, 1.0, best_h);
+            }
+        } else if (assign_ == Assign::BACKING) {
+            // Each distinct (backing, count) routes independently to the genome
+            // whose reference backing it matches best. Error guard: count-1
+            // backings within Hamming 2 of the key's count-majority (consensus)
+            // backing are folded into the consensus instead of routing alone.
+            for (size_t u : mu) {
+                auto v = backings.at(static_cast<uint32_t>(u));  // copy (we fold)
+                // consensus = max-count backing
+                size_t ci = 0;
+                for (size_t i = 1; i < v.size(); ++i)
+                    if (v[i].second > v[ci].second) ci = i;
+                if (v.size() > 1) {
+                    for (size_t i = 0; i < v.size(); ++i) {
+                        if (i == ci || v[i].second != 1) continue;
+                        if (backing_hamming(v[i].first, v[ci].first, k_) <= 2) {
+                            v[ci].second += v[i].second;
+                            v[i].second = 0;  // folded
+                        }
+                    }
+                }
+                // route each surviving backing; collect per-genome (count, min h)
+                std::unordered_map<uint32_t, std::pair<double, int>> got;
+                for (const auto& p : v) {
+                    if (p.second == 0) continue;
+                    int best_h = 1 << 30;
+                    int32_t best_g = -1;
+                    for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
+                        int h = backing_hamming(p.first, eback_[e], k_);
+                        uint32_t g = egid_[e];
+                        if (h < best_h || (h == best_h && best_g >= 0 &&
+                                           matched[g] > matched[best_g])) {
+                            best_h = h;
+                            best_g = static_cast<int32_t>(g);
+                        }
+                    }
+                    if (best_g < 0) continue;
+                    auto& slot = got[best_g];
+                    slot.first += p.second;
+                    slot.second = slot.first == p.second
+                                      ? best_h
+                                      : std::min(slot.second, best_h);
+                }
+                for (const auto& kv : got)
+                    accumulate_m(kv.first, 1.0, kv.second.second, kv.second.first);
             }
         } else {
             // EM soft assignment: r_ug ∝ pi_g * Binom(h_ug | 3k, d_g).
@@ -368,7 +421,7 @@ public:
         std::vector<bool> detected(ng, false);
         for (size_t g = 0; g < ng; ++g) {
             if (assigned[g] < min_assigned_) continue;
-            if (assigned[g] / std::max(matched[g], 1) < DET_MIN_AFRAC) continue;
+            if (assigned[g] / std::max(matched[g], 1) < min_afrac_) continue;
             GenomeResult r = make_result(pool_of(g), names_[g], "genome");
             if (std::isnan(r.cal)) continue;
             detected[g] = true;
@@ -389,7 +442,7 @@ public:
                 if (detected[g] || genus_[g].empty()) continue;
                 if (genus_detected.count(genus_[g])) continue;
                 if (matched[g] < 20 || assigned[g] < 1) continue;
-                if (assigned[g] / std::max(matched[g], 1) < DET_MIN_AFRAC) continue;
+                if (assigned[g] / std::max(matched[g], 1) < min_afrac_) continue;
                 double div_g = (hamsum_m1[g] + hamsum_m2p[g])
                                / std::max(assigned[g] * 3.0 * k_, 1e-9);
                 if (100.0 * (1.0 - div_g) < min_naive_) continue;
