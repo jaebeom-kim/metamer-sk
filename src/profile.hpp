@@ -113,6 +113,8 @@ public:
     int min_clearwins_ = 50;  // OR-alternative to afrac (OVERNIGHT2 Phase 1)
     bool variants_ = true;    // hidden-congener detection (OVERNIGHT2 Phase 3)
     int threads_ = 1;         // read-scanning threads
+    int frame_max_stops_ = -1;  // >=0: skip frames with more stops (Phase 5)
+    mutable long frames_scanned_ = 0, frames_skipped_ = 0;
     mutable double delta_estimated_ = 0;
     std::vector<std::string> genus_;  // parallel to names_; "" = unknown
 
@@ -260,9 +262,16 @@ public:
         std::unordered_map<uint32_t,
                            std::vector<std::pair<uint64_t, uint32_t>>> backings;
 
+        auto scan_read = [&](const std::string& seq, auto&& hit) {
+            if (frame_max_stops_ >= 0)
+                scan_sixframe_filtered(seq, k_, frame_max_stops_,
+                                       frames_scanned_, frames_skipped_, hit);
+            else
+                scan_sixframe(seq, k_, hit);
+        };
         if (threads_ <= 1) {
             read_fasta(reads_path, [&](const std::string&, const std::string& seq) {
-                scan_sixframe(seq, k_, [&](uint64_t key, uint64_t back) {
+                scan_read(seq, [&](uint64_t key, uint64_t back) {
                     long u = ufind(key);
                     if (u < 0) return;
                     ++mult[u];
@@ -281,19 +290,30 @@ public:
             });
             const int T = threads_;
             std::vector<std::vector<std::pair<uint32_t, uint64_t>>> hits(T);
+            std::vector<long> fsc(T, 0), fsk(T, 0);
             std::vector<std::thread> pool;
             for (int t = 0; t < T; ++t)
                 pool.emplace_back([&, t]() {
                     auto& h = hits[t];
-                    for (size_t i = t; i < reads.size(); i += T)
-                        scan_sixframe(reads[i], k_,
-                                      [&](uint64_t key, uint64_t back) {
-                            long u = ufind(key);
-                            if (u >= 0)
-                                h.emplace_back(static_cast<uint32_t>(u), back);
-                        });
+                    auto hit = [&](uint64_t key, uint64_t back) {
+                        long u = ufind(key);
+                        if (u >= 0)
+                            h.emplace_back(static_cast<uint32_t>(u), back);
+                    };
+                    for (size_t i = t; i < reads.size(); i += T) {
+                        if (frame_max_stops_ >= 0)
+                            scan_sixframe_filtered(reads[i], k_,
+                                                   frame_max_stops_,
+                                                   fsc[t], fsk[t], hit);
+                        else
+                            scan_sixframe(reads[i], k_, hit);
+                    }
                 });
             for (auto& th : pool) th.join();
+            for (int t = 0; t < T; ++t) {
+                frames_scanned_ += fsc[t];
+                frames_skipped_ += fsk[t];
+            }
             for (const auto& h : hits)
                 for (const auto& [u, back] : h) {
                     ++mult[u];

@@ -136,6 +136,7 @@ static int run_cli(int argc, char** argv) {
         int min_clearwins = 50;
         bool variants = true;
         int threads = 1;
+        int frame_max_stops = -1;
         for (int i = 2; i < argc; ++i) {
             if (!std::strcmp(argv[i], "-d") && i + 1 < argc) dir = argv[++i];
             else if (!std::strcmp(argv[i], "-r") && i + 1 < argc) reads = argv[++i];
@@ -151,6 +152,8 @@ static int run_cli(int argc, char** argv) {
             else if (!std::strcmp(argv[i], "--no-variants")) variants = false;
             else if (!std::strcmp(argv[i], "-t") && i + 1 < argc)
                 threads = std::atoi(argv[++i]);
+            else if (!std::strcmp(argv[i], "--frame-filter") && i + 1 < argc)
+                frame_max_stops = std::atoi(argv[++i]);
             else if (!std::strcmp(argv[i], "--assign") && i + 1 < argc)
                 assign = argv[++i];
             else if (!std::strcmp(argv[i], "--genus-map") && i + 1 < argc)
@@ -171,6 +174,7 @@ static int run_cli(int argc, char** argv) {
         prof.min_clearwins_ = min_clearwins;
         prof.variants_ = variants;
         prof.threads_ = threads;
+        prof.frame_max_stops_ = frame_max_stops;
         DIR* dp = opendir(dir.c_str());
         if (dp) {
             std::vector<std::string> files;
@@ -192,6 +196,13 @@ static int run_cli(int argc, char** argv) {
         std::fprintf(stderr, "DB: %zu genomes, %zu entries, %zu distinct keys\n",
                      prof.names_.size(), prof.ekey_.size(), prof.ukey_.size());
         auto results = prof.run(reads);
+        if (frame_max_stops >= 0)
+            std::fprintf(stderr, "frame filter: scanned %ld, skipped %ld "
+                         "(%.1f%%)\n", prof.frames_scanned_,
+                         prof.frames_skipped_,
+                         100.0 * prof.frames_skipped_ /
+                             std::max(prof.frames_scanned_ +
+                                      prof.frames_skipped_, 1L));
         std::fprintf(stderr, "error-contamination delta (per-site): %.6f%s\n",
                      prof.delta_estimated_,
                      err_correct ? "" : " (correction disabled)");

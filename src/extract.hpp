@@ -63,6 +63,40 @@ void scan_sixframe(const std::string& seq, int k, Fn&& emit) {
                 scan_cds(s->substr(off), k, emit);
 }
 
+// Stop codons (group X) in one frame of a sequence.
+inline int frame_stops(const std::string& s, int off) {
+    const auto& c2g = codon2group();
+    const int8_t stop = static_cast<int8_t>(symbols().find('X'));
+    int n = 0;
+    for (size_t i = off; i + 2 < s.size(); i += 3) {
+        int b1 = nt2code(s[i]), b2 = nt2code(s[i + 1]), b3 = nt2code(s[i + 2]);
+        if (b1 < 0 || b2 < 0 || b3 < 0) continue;
+        if (c2g[(b1 << 4) | (b2 << 2) | b3] == stop) ++n;
+    }
+    return n;
+}
+
+// Six-frame scan with a stop-codon prefilter: frames with > max_stops stop
+// codons are almost surely non-coding (wrong frame); a true coding frame of a
+// 150 bp read has ~0 stops (<=2 if it spans a gene boundary), a random frame
+// ~2.3. Skipped-frame count is reported via the counters.
+template <typename Fn>
+void scan_sixframe_filtered(const std::string& seq, int k, int max_stops,
+                            long& frames_scanned, long& frames_skipped,
+                            Fn&& emit) {
+    const std::string rc = revcomp(seq);
+    for (const std::string* s : {&seq, &rc})
+        for (int off = 0; off < 3; ++off) {
+            if (static_cast<int>(s->size()) - off < 3 * k) continue;
+            if (frame_stops(*s, off) > max_stops) {
+                ++frames_skipped;
+                continue;
+            }
+            ++frames_scanned;
+            scan_cds(s->substr(off), k, emit);
+        }
+}
+
 // Hamming distance between two packed backings over n codons.
 inline int backing_hamming(uint64_t a, uint64_t b, int k) {
     uint64_t x = a ^ b;
