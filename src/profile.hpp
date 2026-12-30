@@ -187,11 +187,12 @@ public:
         // assignment stage -> soft per-genome stats (WTA produces 0/1 weights)
         // strata: multiplicity-1 vs >=2 (error correction), counts for lambda
         std::vector<double> assigned(ng, 0), n1(ng, 0), n2(ng, 0);
-        std::vector<double> nm1(ng, 0), nm2p(ng, 0);
+        std::vector<double> nm1(ng, 0), nm2p(ng, 0), multsum(ng, 0);
         std::vector<double> hamsum_m1(ng, 0), hamsum_m2p(ng, 0);
 
         auto accumulate = [&](size_t u, uint32_t g, double w, double h) {
             assigned[g] += w;
+            multsum[g] += w * mult[u];
             if (mult[u] == 1) {
                 nm1[g] += w;
                 hamsum_m1[g] += w * h;
@@ -300,7 +301,7 @@ public:
         // shared result math over pooled raw statistics
         struct Pool {
             double assigned = 0, nm1 = 0, nm2p = 0, hm1 = 0, hm2p = 0,
-                   n1 = 0, n2 = 0;
+                   n1 = 0, n2 = 0, msum = 0;
             int matched = 0;
             size_t sketch = 0;
             uint64_t total_nt = 0;
@@ -325,6 +326,11 @@ public:
             if (r.naive < min_naive_) return r;
             if (p.n1 >= 5 && p.n2 >= 3)
                 r.lambda = 2.0 * p.n2 / p.n1;
+            else if (p.assigned > 0 && p.msum / p.assigned >= 3.0)
+                // high coverage: multiplicity-1/2 keys vanish and the ratio
+                // estimator is undefined; mean multiplicity ≈ lambda there
+                // (E[mult | mult>=1] = lambda/(1-e^-lambda) -> lambda).
+                r.lambda = p.msum / p.assigned;
             double acont = p.assigned / p.sketch;
             if (!std::isnan(r.lambda) && r.lambda > 0)
                 r.corr_cont = std::min(acont / (1.0 - std::exp(-r.lambda)), 1.0);
@@ -346,7 +352,7 @@ public:
             Pool p;
             p.assigned = assigned[g]; p.nm1 = nm1[g]; p.nm2p = nm2p[g];
             p.hm1 = hamsum_m1[g]; p.hm2p = hamsum_m2p[g];
-            p.n1 = n1[g]; p.n2 = n2[g];
+            p.n1 = n1[g]; p.n2 = n2[g]; p.msum = multsum[g];
             p.matched = matched[g]; p.sketch = gsketch_[g];
             p.total_nt = gtotal_nt_[g];
             return p;
@@ -390,7 +396,7 @@ public:
                 for (size_t g : kv.second) {
                     p.assigned += assigned[g]; p.nm1 += nm1[g]; p.nm2p += nm2p[g];
                     p.hm1 += hamsum_m1[g]; p.hm2p += hamsum_m2p[g];
-                    p.n1 += n1[g]; p.n2 += n2[g];
+                    p.n1 += n1[g]; p.n2 += n2[g]; p.msum += multsum[g];
                     p.matched += matched[g];
                     p.sketch += gsketch_[g];
                     if (assigned[g] > assigned[best]) best = g;
