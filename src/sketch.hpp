@@ -25,16 +25,18 @@ inline uint64_t splitmix64(uint64_t x) {
 struct Sketch {
     int k = 9;
     uint64_t scaled = 200;
+    uint64_t total_nt = 0;           // summed CDS length (abundance weighting)
     std::vector<uint64_t> keys;      // sorted
     std::vector<uint64_t> backings;  // parallel to keys
 
-    static constexpr uint64_t MAGIC = 0x4D534B3153ULL;  // "MSK1S"
+    static constexpr uint64_t MAGIC = 0x4D534B3253ULL;  // "MSK2S"
 
     void save(const std::string& path) const {
         FILE* f = std::fopen(path.c_str(), "wb");
         if (!f) throw std::runtime_error("cannot write " + path);
-        uint64_t hdr[4] = {MAGIC, static_cast<uint64_t>(k), scaled, keys.size()};
-        std::fwrite(hdr, 8, 4, f);
+        uint64_t hdr[5] = {MAGIC, static_cast<uint64_t>(k), scaled,
+                           total_nt, keys.size()};
+        std::fwrite(hdr, 8, 5, f);
         std::fwrite(keys.data(), 8, keys.size(), f);
         std::fwrite(backings.data(), 8, backings.size(), f);
         std::fclose(f);
@@ -43,14 +45,15 @@ struct Sketch {
     static Sketch load(const std::string& path) {
         FILE* f = std::fopen(path.c_str(), "rb");
         if (!f) throw std::runtime_error("cannot read " + path);
-        uint64_t hdr[4];
-        if (std::fread(hdr, 8, 4, f) != 4 || hdr[0] != MAGIC)
+        uint64_t hdr[5];
+        if (std::fread(hdr, 8, 5, f) != 5 || hdr[0] != MAGIC)
             throw std::runtime_error("bad sketch file " + path);
         Sketch s;
         s.k = static_cast<int>(hdr[1]);
         s.scaled = hdr[2];
-        s.keys.resize(hdr[3]);
-        s.backings.resize(hdr[3]);
+        s.total_nt = hdr[3];
+        s.keys.resize(hdr[4]);
+        s.backings.resize(hdr[4]);
         if (std::fread(s.keys.data(), 8, s.keys.size(), f) != s.keys.size() ||
             std::fread(s.backings.data(), 8, s.backings.size(), f) != s.backings.size())
             throw std::runtime_error("truncated sketch file " + path);
@@ -63,7 +66,9 @@ struct Sketch {
 inline Sketch sketch_cds(const std::string& fasta_path, int k, uint64_t scaled) {
     const uint64_t thresh = (scaled <= 1) ? ~0ULL : ~0ULL / scaled;
     std::unordered_map<uint64_t, uint64_t> best;  // key -> min backing
+    uint64_t total_nt = 0;
     read_fasta(fasta_path, [&](const std::string&, const std::string& seq) {
+        total_nt += seq.size();
         scan_cds(seq, k, [&](uint64_t key, uint64_t back) {
             if (splitmix64(key) > thresh) return;
             auto it = best.find(key);
@@ -74,6 +79,7 @@ inline Sketch sketch_cds(const std::string& fasta_path, int k, uint64_t scaled) 
     Sketch s;
     s.k = k;
     s.scaled = scaled;
+    s.total_nt = total_nt;
     s.keys.reserve(best.size());
     for (auto& kv : best) s.keys.push_back(kv.first);
     std::sort(s.keys.begin(), s.keys.end());

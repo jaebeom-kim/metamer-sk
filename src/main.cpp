@@ -4,7 +4,10 @@
 //   compare <a.msk> <b.msk>              (TSV row to stdout)
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
 #include <string>
+#include <vector>
+#include "profile.hpp"
 #include "sketch.hpp"
 
 static int usage() {
@@ -12,7 +15,8 @@ static int usage() {
         "metamer-sk — metamer FracMinHash sketching (M15-9 configuration)\n"
         "usage:\n"
         "  metamer-sk sketch -i <cds.fna> -o <out.msk> [-c <scaled=200>] [-k <9>]\n"
-        "  metamer-sk compare <a.msk> <b.msk>\n");
+        "  metamer-sk compare <a.msk> <b.msk>\n"
+        "  metamer-sk profile -d <sketch_dir> -r <reads.fasta>\n");
     return 1;
 }
 
@@ -36,6 +40,44 @@ int main(int argc, char** argv) {
         s.save(out);
         std::fprintf(stderr, "sketched %zu keys (k=%d, c=%llu) -> %s\n",
                      s.keys.size(), k, (unsigned long long)scaled, out.c_str());
+        return 0;
+    }
+
+    if (cmd == "profile") {
+        std::string dir, reads;
+        for (int i = 2; i + 1 < argc; i += 2) {
+            if (!std::strcmp(argv[i], "-d")) dir = argv[i + 1];
+            else if (!std::strcmp(argv[i], "-r")) reads = argv[i + 1];
+            else return usage();
+        }
+        if (dir.empty() || reads.empty()) return usage();
+        msk::Profiler prof;
+        DIR* dp = opendir(dir.c_str());
+        if (!dp) { std::fprintf(stderr, "cannot open %s\n", dir.c_str()); return 1; }
+        std::vector<std::string> files;
+        while (dirent* e = readdir(dp)) {
+            std::string fn = e->d_name;
+            if (fn.size() > 4 && fn.substr(fn.size() - 4) == ".msk")
+                files.push_back(fn);
+        }
+        closedir(dp);
+        std::sort(files.begin(), files.end());
+        for (const auto& fn : files)
+            prof.add_genome(fn.substr(0, fn.size() - 4),
+                            msk::Sketch::load(dir + "/" + fn));
+        prof.finalize();
+        std::fprintf(stderr, "DB: %zu genomes, %zu entries, %zu distinct keys\n",
+                     prof.names_.size(), prof.ekey_.size(), prof.ukey_.size());
+        auto results = prof.run(reads);
+        std::printf("genome\tsketch\tmatched\tassigned\tcont\tlambda\tcorr_cont\t"
+                    "match_div\tnaive_ani\tcal_ani\test_ani\tci90_lo\tci90_hi\t"
+                    "seq_abundance_pct\n");
+        for (const auto& r : results)
+            std::printf("%s\t%zu\t%d\t%d\t%.5f\t%.4f\t%.5f\t%.6f\t%.3f\t%.3f\t"
+                        "%.3f\t%.2f\t%.2f\t%.4f\n",
+                        r.name.c_str(), r.sketch, r.matched, r.assigned, r.cont,
+                        r.lambda, r.corr_cont, r.div, r.naive, r.cal, r.est,
+                        r.ci_lo, r.ci_hi, r.abundance);
         return 0;
     }
 

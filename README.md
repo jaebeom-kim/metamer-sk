@@ -51,10 +51,30 @@ Gene calling is external (Prodigal `-p single -d`), as in the prototype.
   full-set (c=1) sketch+compare of a genome pair in 1.8 s vs 8.4 s for
   the Python reference.
 
+## Profile command
+
+```
+metamer-sk profile -d <dir of .msk> -r reads.fasta > profile.tsv
+```
+
+Port of `../src/profile_metamers.py` + the production rules from the
+benchmark pushes: six-frame read scanning, λ̂ via ratio-of-multiplicities,
+winner-take-all key reassignment (min Hamming, tie → larger match set),
+calibrated ANI (model B, M15-9), two-regime estimator (naive Hamming ANI when
+corrected containment ≥ 0.8), pre-registered detection rule
+(assigned ≥ 50 ∧ afrac ≥ 0.15 ∧ est-ANI ≥ 75), and the conformal 90% CI
+table from Push M baked in (`results/ci_table.tsv`).
+
+End-to-end validation on benchmark community s7 (400k reads vs all 3,274
+reference genomes): all 12 truth members detected, every 90% CI covers its
+truth (including a stand-in at true ANI ~81.7 where skani cannot align),
+background FPs removed by the ANI floor; estimates agree with the Python
+profiler within FracMinHash sampling error (hashes differ by design).
+Runtime: DB build 60 s for 3,274 genomes on 8 cores (Python: ~2.5 h);
+profiling 23 s single-threaded (Python: ~2.5 min).
+
 ## Not yet implemented
 
-- `profile` (reads vs sketch DB: six-frame scanning is in `extract.hpp`;
-  needs DB container, λ̂ estimator, winner-take-all reassignment, calibrated
-  ANI + conformal CI lookup — port of `../src/profile_metamers.py`).
-- Multi-threading; sketch DB packing; translation-table 4 handling
-  (see `../notes/translation-table-issue.md`).
+- Multi-threading; single-file sketch DB container; translation-table 4
+  handling (see `../notes/translation-table-issue.md`); read-side
+  error-contamination correction (`../notes/hamming-error-correction.md`).
