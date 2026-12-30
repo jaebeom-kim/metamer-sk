@@ -12,10 +12,10 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
-#include <array>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include "fasta.hpp"
 #include "sketch.hpp"
@@ -145,19 +145,23 @@ public:
     std::vector<GenomeResult> run(const std::string& reads_path) const {
         const size_t nu = ukey_.size();
         std::vector<uint32_t> mult(nu, 0);
-        std::vector<std::array<uint64_t, 3>> rb(nu);
-        std::vector<uint8_t> rbn(nu, 0);
+        // Per matched key: full multiset of distinct read backings with counts.
+        // Matched keys are a tiny fraction of the DB (~10^4 of ~10^6-10^7), so
+        // this is a few MB; counts are order-independent (unlike the previous
+        // first-come 3-slot cap) and enable per-backing statistics (error
+        // tests, hidden-congener detection).
+        std::unordered_map<uint32_t,
+                           std::vector<std::pair<uint64_t, uint32_t>>> backings;
 
         read_fasta(reads_path, [&](const std::string&, const std::string& seq) {
             scan_sixframe(seq, k_, [&](uint64_t key, uint64_t back) {
                 long u = ufind(key);
                 if (u < 0) return;
                 ++mult[u];
-                auto& arr = rb[u];
-                uint8_t& n = rbn[u];
-                for (int i = 0; i < n; ++i)
-                    if (arr[i] == back) return;
-                if (n < 3) arr[n++] = back;
+                auto& v = backings[static_cast<uint32_t>(u)];
+                for (auto& p : v)
+                    if (p.first == back) { ++p.second; return; }
+                v.emplace_back(back, 1);
             });
         });
 
@@ -176,10 +180,11 @@ public:
         for (size_t u = 0; u < nu; ++u) {
             if (!mult[u]) continue;
             mu.push_back(u);
+            const auto& v = backings.at(static_cast<uint32_t>(u));
             for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
                 int h = 1 << 30;
-                for (int i = 0; i < rbn[u]; ++i)
-                    h = std::min(h, backing_hamming(rb[u][i], eback_[e], k_));
+                for (const auto& p : v)
+                    h = std::min(h, backing_hamming(p.first, eback_[e], k_));
                 eham[e] = h;
             }
         }
