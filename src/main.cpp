@@ -45,13 +45,16 @@ int main(int argc, char** argv) {
 
     if (cmd == "profile") {
         std::string dir, reads;
-        for (int i = 2; i + 1 < argc; i += 2) {
-            if (!std::strcmp(argv[i], "-d")) dir = argv[i + 1];
-            else if (!std::strcmp(argv[i], "-r")) reads = argv[i + 1];
+        bool err_correct = true;
+        for (int i = 2; i < argc; ++i) {
+            if (!std::strcmp(argv[i], "-d") && i + 1 < argc) dir = argv[++i];
+            else if (!std::strcmp(argv[i], "-r") && i + 1 < argc) reads = argv[++i];
+            else if (!std::strcmp(argv[i], "--no-err-correction")) err_correct = false;
             else return usage();
         }
         if (dir.empty() || reads.empty()) return usage();
         msk::Profiler prof;
+        prof.err_correct_ = err_correct;
         DIR* dp = opendir(dir.c_str());
         if (!dp) { std::fprintf(stderr, "cannot open %s\n", dir.c_str()); return 1; }
         std::vector<std::string> files;
@@ -69,15 +72,18 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "DB: %zu genomes, %zu entries, %zu distinct keys\n",
                      prof.names_.size(), prof.ekey_.size(), prof.ukey_.size());
         auto results = prof.run(reads);
+        std::fprintf(stderr, "error-contamination delta (per-site): %.6f%s\n",
+                     prof.delta_estimated_,
+                     err_correct ? "" : " (correction disabled)");
         std::printf("genome\tsketch\tmatched\tassigned\tcont\tlambda\tcorr_cont\t"
-                    "match_div\tnaive_ani\tcal_ani\test_ani\tci90_lo\tci90_hi\t"
-                    "seq_abundance_pct\n");
+                    "match_div\tmatch_div_raw\terr_delta\tnaive_ani\tcal_ani\t"
+                    "est_ani\tci90_lo\tci90_hi\tseq_abundance_pct\n");
         for (const auto& r : results)
-            std::printf("%s\t%zu\t%d\t%d\t%.5f\t%.4f\t%.5f\t%.6f\t%.3f\t%.3f\t"
-                        "%.3f\t%.2f\t%.2f\t%.4f\n",
+            std::printf("%s\t%zu\t%d\t%d\t%.5f\t%.4f\t%.5f\t%.6f\t%.6f\t%.6f\t"
+                        "%.3f\t%.3f\t%.3f\t%.2f\t%.2f\t%.4f\n",
                         r.name.c_str(), r.sketch, r.matched, r.assigned, r.cont,
-                        r.lambda, r.corr_cont, r.div, r.naive, r.cal, r.est,
-                        r.ci_lo, r.ci_hi, r.abundance);
+                        r.lambda, r.corr_cont, r.div, r.div_raw, r.delta,
+                        r.naive, r.cal, r.est, r.ci_lo, r.ci_hi, r.abundance);
         return 0;
     }
 

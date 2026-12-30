@@ -55,7 +55,7 @@ struct GenomeResult {
     size_t sketch = 0;
     int matched = 0, assigned = 0;
     double cont = 0, lambda = NAN, corr_cont = NAN;
-    double div = NAN, naive = NAN, cal = NAN, est = NAN;
+    double div = NAN, div_raw = NAN, delta = 0, naive = NAN, cal = NAN, est = NAN;
     double ci_lo = NAN, ci_hi = NAN;
     double abundance = 0;  // sequence abundance (%), lambda * total_nt mass
     uint64_t total_nt = 0;
@@ -64,6 +64,8 @@ struct GenomeResult {
 class Profiler {
 public:
     int k_ = 9;
+    bool err_correct_ = true;
+    mutable double delta_estimated_ = 0;
     std::vector<std::string> names_;
     std::vector<uint64_t> gtotal_nt_;
     std::vector<size_t> gsketch_;
@@ -164,17 +166,40 @@ public:
             winner[u] = best_g;
             wham[u] = best_h;
         }
-        // pass 3: assigned stats per genome
+        // pass 3: assigned stats per genome, Hamming stratified by multiplicity
+        // (multiplicity-1 keys carry read-error contamination that min-Hamming
+        // cannot remove; see notes/hamming-error-correction.md)
         std::vector<int> assigned(ng, 0), n1(ng, 0), n2(ng, 0);
-        std::vector<long long> hamsum(ng, 0);
+        std::vector<int> nm1(ng, 0), nm2p(ng, 0);
+        std::vector<long long> hamsum_m1(ng, 0), hamsum_m2p(ng, 0);
         for (size_t u = 0; u < nu; ++u) {
             int32_t g = winner[u];
             if (g < 0) continue;
             ++assigned[g];
-            hamsum[g] += wham[u];
-            if (mult[u] == 1) ++n1[g];
-            else if (mult[u] == 2) ++n2[g];
+            if (mult[u] == 1) {
+                ++nm1[g];
+                hamsum_m1[g] += wham[u];
+                ++n1[g];
+            } else {
+                ++nm2p[g];
+                hamsum_m2p[g] += wham[u];
+                if (mult[u] == 2) ++n2[g];
+            }
         }
+        // sample-level contamination delta: pooled per-site divergence gap
+        // between the strata on genomes well-covered in both
+        double dnum = 0, dden = 0;
+        for (size_t g = 0; g < ng; ++g) {
+            if (nm1[g] >= 100 && nm2p[g] >= 100) {
+                double d1 = static_cast<double>(hamsum_m1[g]) / (nm1[g] * 3.0 * k_);
+                double d2 = static_cast<double>(hamsum_m2p[g]) / (nm2p[g] * 3.0 * k_);
+                double w = std::min(nm1[g], nm2p[g]);
+                dnum += w * (d1 - d2);
+                dden += w;
+            }
+        }
+        double delta = (dden > 0 && err_correct_) ? std::max(dnum / dden, 0.0) : 0.0;
+        delta_estimated_ = delta;
 
         std::vector<GenomeResult> out;
         double mass_total = 0;
@@ -189,7 +214,13 @@ public:
             r.assigned = assigned[g];
             r.total_nt = gtotal_nt_[g];
             r.cont = static_cast<double>(matched[g]) / gsketch_[g];
-            r.div = static_cast<double>(hamsum[g]) / (assigned[g] * 3.0 * k_);
+            const double sites = assigned[g] * 3.0 * k_;
+            r.div_raw = static_cast<double>(hamsum_m1[g] + hamsum_m2p[g]) / sites;
+            double ham_corr = static_cast<double>(hamsum_m2p[g])
+                + std::max(static_cast<double>(hamsum_m1[g])
+                           - delta * nm1[g] * 3.0 * k_, 0.0);
+            r.div = ham_corr / sites;
+            r.delta = delta;
             r.naive = 100.0 * (1.0 - r.div);
             if (r.naive < DET_MIN_NAIVE) continue;
             if (n1[g] >= 5 && n2[g] >= 3)
