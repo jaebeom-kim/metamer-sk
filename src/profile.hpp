@@ -60,7 +60,7 @@ struct GenomeResult {
     std::string name;
     std::string level = "genome";  // "genome" or "genus" (aggregated)
     size_t sketch = 0;
-    int matched = 0, assigned = 0;
+    int matched = 0, assigned = 0, clearwins = 0;
     double cont = 0, lambda = NAN, corr_cont = NAN;
     double div = NAN, div_raw = NAN, delta = 0, naive = NAN, cal = NAN, est = NAN;
     double ci_lo = NAN, ci_hi = NAN;
@@ -77,6 +77,7 @@ public:
     int min_assigned_ = DET_MIN_ASSIGNED;
     double min_naive_ = DET_MIN_NAIVE;
     double min_afrac_ = DET_MIN_AFRAC;
+    int min_clearwins_ = 50;  // OR-alternative to afrac (OVERNIGHT2 Phase 1)
     mutable double delta_estimated_ = 0;
     std::vector<std::string> genus_;  // parallel to names_; "" = unknown
 
@@ -185,19 +186,31 @@ public:
                 ++matched[egid_[e]];
         }
         // pass 2: per-(matched key, entry) min Hamming against read backings;
-        // compact lists of matched entries
+        // compact lists of matched entries. Also count per-genome CLEAR WINS:
+        // keys where the genome beats every competitor strictly at h <= 1 (or
+        // is the key's only holder, same h bar). A genuinely present genome's
+        // own reads hit its sketch at h=0; shadows tie or lose; deep-homology
+        // FPs win only at large h — so clear wins separate rare true members
+        // from both (OVERNIGHT2 Phase 1).
         std::vector<size_t> mu;              // matched unique-key indices
         std::vector<int> eham(ekey_.size(), -1);
+        std::vector<int> clearwins(names_.size(), 0);
         for (size_t u = 0; u < nu; ++u) {
             if (!mult[u]) continue;
             mu.push_back(u);
             const auto& v = backings.at(static_cast<uint32_t>(u));
+            int best_h = 1 << 30, second_h = 1 << 30;
+            uint32_t best_e = uoff_[u];
             for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
                 int h = 1 << 30;
                 for (const auto& p : v)
                     h = std::min(h, backing_hamming(p.first, eback_[e], k_));
                 eham[e] = h;
+                if (h < best_h) { second_h = best_h; best_h = h; best_e = e; }
+                else if (h < second_h) second_h = h;
             }
+            if (best_h <= 1 && best_h < second_h)
+                ++clearwins[egid_[best_e]];
         }
 
         // assignment stage -> soft per-genome stats (WTA produces 0/1 weights)
@@ -555,9 +568,14 @@ public:
         std::vector<bool> detected(ng, false);
         for (size_t g = 0; g < ng; ++g) {
             if (assigned[g] < min_assigned_) continue;
-            if (assigned[g] / std::max(matched[g], 1) < min_afrac_) continue;
+            // evidence gate: shadow-ratio test OR clear-wins test
+            bool afrac_ok =
+                assigned[g] / std::max(matched[g], 1) >= min_afrac_;
+            bool clearwin_ok = clearwins[g] >= min_clearwins_;
+            if (!afrac_ok && !clearwin_ok) continue;
             GenomeResult r = make_result(pool_of(g), names_[g], "genome");
             if (std::isnan(r.cal)) continue;
+            r.clearwins = clearwins[g];
             detected[g] = true;
             mass_total += r.abundance;
             out.push_back(std::move(r));
@@ -600,6 +618,7 @@ public:
                 GenomeResult r = make_result(
                     p, "genus:" + kv.first + "|" + names_[best], "genus");
                 if (std::isnan(r.cal)) continue;
+                for (size_t g : kv.second) r.clearwins += clearwins[g];
                 mass_total += r.abundance;
                 out.push_back(std::move(r));
             }

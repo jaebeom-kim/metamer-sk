@@ -69,6 +69,7 @@ static int run_cli(int argc, char** argv) {
         int min_assigned = msk::DET_MIN_ASSIGNED;
         double min_naive = msk::DET_MIN_NAIVE;
         double min_afrac = msk::DET_MIN_AFRAC;
+        int min_clearwins = 50;
         for (int i = 2; i < argc; ++i) {
             if (!std::strcmp(argv[i], "-d") && i + 1 < argc) dir = argv[++i];
             else if (!std::strcmp(argv[i], "-r") && i + 1 < argc) reads = argv[++i];
@@ -79,6 +80,8 @@ static int run_cli(int argc, char** argv) {
                 min_naive = std::atof(argv[++i]);
             else if (!std::strcmp(argv[i], "--min-afrac") && i + 1 < argc)
                 min_afrac = std::atof(argv[++i]);
+            else if (!std::strcmp(argv[i], "--min-clearwins") && i + 1 < argc)
+                min_clearwins = std::atoi(argv[++i]);
             else if (!std::strcmp(argv[i], "--assign") && i + 1 < argc)
                 assign = argv[++i];
             else if (!std::strcmp(argv[i], "--genus-map") && i + 1 < argc)
@@ -96,6 +99,7 @@ static int run_cli(int argc, char** argv) {
         prof.min_assigned_ = min_assigned;
         prof.min_naive_ = min_naive;
         prof.min_afrac_ = min_afrac;
+        prof.min_clearwins_ = min_clearwins;
         DIR* dp = opendir(dir.c_str());
         if (!dp) { std::fprintf(stderr, "cannot open %s\n", dir.c_str()); return 1; }
         std::vector<std::string> files;
@@ -117,16 +121,17 @@ static int run_cli(int argc, char** argv) {
         std::fprintf(stderr, "error-contamination delta (per-site): %.6f%s\n",
                      prof.delta_estimated_,
                      err_correct ? "" : " (correction disabled)");
-        std::printf("genome\tlevel\tsketch\tmatched\tassigned\tcont\tlambda\t"
-                    "corr_cont\tmatch_div\tmatch_div_raw\terr_delta\tnaive_ani\t"
-                    "cal_ani\test_ani\tci90_lo\tci90_hi\tseq_abundance_pct\n");
+        std::printf("genome\tlevel\tsketch\tmatched\tassigned\tclearwins\tcont\t"
+                    "lambda\tcorr_cont\tmatch_div\tmatch_div_raw\terr_delta\t"
+                    "naive_ani\tcal_ani\test_ani\tci90_lo\tci90_hi\t"
+                    "seq_abundance_pct\n");
         for (const auto& r : results)
-            std::printf("%s\t%s\t%zu\t%d\t%d\t%.5f\t%.4f\t%.5f\t%.6f\t%.6f\t"
-                        "%.6f\t%.3f\t%.3f\t%.3f\t%.2f\t%.2f\t%.4f\n",
+            std::printf("%s\t%s\t%zu\t%d\t%d\t%d\t%.5f\t%.4f\t%.5f\t%.6f\t"
+                        "%.6f\t%.6f\t%.3f\t%.3f\t%.3f\t%.2f\t%.2f\t%.4f\n",
                         r.name.c_str(), r.level.c_str(), r.sketch, r.matched,
-                        r.assigned, r.cont, r.lambda, r.corr_cont, r.div,
-                        r.div_raw, r.delta, r.naive, r.cal, r.est, r.ci_lo,
-                        r.ci_hi, r.abundance);
+                        r.assigned, r.clearwins, r.cont, r.lambda, r.corr_cont,
+                        r.div, r.div_raw, r.delta, r.naive, r.cal, r.est,
+                        r.ci_lo, r.ci_hi, r.abundance);
         return 0;
     }
 
