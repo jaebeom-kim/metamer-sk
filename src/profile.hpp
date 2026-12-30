@@ -145,6 +145,66 @@ public:
 
     uint64_t scaled_ = 0;
 
+    // Single-file DB container: "MSKDB1", k, scaled, n_genomes, then per
+    // genome {name_len, name, total_nt, n_keys, keys[], backings[]}.
+    static constexpr uint64_t DB_MAGIC = 0x4D534B4442310000ULL;
+
+    void save_db(const std::string& path) const {
+        FILE* f = std::fopen(path.c_str(), "wb");
+        if (!f) throw std::runtime_error("cannot write " + path);
+        uint64_t hdr[4] = {DB_MAGIC, static_cast<uint64_t>(k_), scaled_,
+                           names_.size()};
+        bool ok = std::fwrite(hdr, 8, 4, f) == 4;
+        // entries are stored sorted globally; regroup per genome for writing
+        std::vector<std::vector<std::pair<uint64_t, uint64_t>>> per(names_.size());
+        for (size_t i = 0; i < ekey_.size(); ++i)
+            per[egid_[i]].emplace_back(ekey_[i], eback_[i]);
+        for (size_t g = 0; g < names_.size(); ++g) {
+            uint64_t nl = names_[g].size(), nk = per[g].size();
+            ok = ok && std::fwrite(&nl, 8, 1, f) == 1
+                 && std::fwrite(names_[g].data(), 1, nl, f) == nl
+                 && std::fwrite(&gtotal_nt_[g], 8, 1, f) == 1
+                 && std::fwrite(&nk, 8, 1, f) == 1;
+            for (const auto& kb : per[g]) {
+                ok = ok && std::fwrite(&kb.first, 8, 1, f) == 1;
+            }
+            for (const auto& kb : per[g]) {
+                ok = ok && std::fwrite(&kb.second, 8, 1, f) == 1;
+            }
+        }
+        ok = (std::fclose(f) == 0) && ok;
+        if (!ok) throw std::runtime_error("short write to " + path);
+    }
+
+    void load_db(const std::string& path) {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) throw std::runtime_error("cannot read " + path);
+        uint64_t hdr[4];
+        if (std::fread(hdr, 8, 4, f) != 4 || hdr[0] != DB_MAGIC)
+            throw std::runtime_error("bad DB container " + path);
+        size_t ngen = hdr[3];
+        for (size_t g = 0; g < ngen; ++g) {
+            uint64_t nl = 0, tnt = 0, nk = 0;
+            if (std::fread(&nl, 8, 1, f) != 1) throw std::runtime_error("truncated DB");
+            std::string name(nl, '\0');
+            if (std::fread(&name[0], 1, nl, f) != nl
+                || std::fread(&tnt, 8, 1, f) != 1
+                || std::fread(&nk, 8, 1, f) != 1)
+                throw std::runtime_error("truncated DB");
+            Sketch s;
+            s.k = static_cast<int>(hdr[1]);
+            s.scaled = hdr[2];
+            s.total_nt = tnt;
+            s.keys.resize(nk);
+            s.backings.resize(nk);
+            if (std::fread(s.keys.data(), 8, nk, f) != nk
+                || std::fread(s.backings.data(), 8, nk, f) != nk)
+                throw std::runtime_error("truncated DB");
+            add_genome(name, s);
+        }
+        std::fclose(f);
+    }
+
     void add_genome(const std::string& name, const Sketch& s) {
         if (names_.empty()) { k_ = s.k; scaled_ = s.scaled; }
         else if (s.k != k_) throw std::runtime_error("k mismatch in DB");
@@ -787,6 +847,11 @@ public:
             }
         }
 
+        // NOTE: empirical-Bayes abundance shrinkage toward the community mean
+        // was implemented and REVERTED (OVERNIGHT2 Phase 4.6): on log-spread
+        // communities it biases genuine low-abundance members upward
+        // (member L1 1.04 -> 1.28 on s7). Uncertainty is communicated via
+        // CIs instead.
         for (auto& r : out)
             r.abundance = 100.0 * r.abundance / std::max(mass_total, 1e-12);
         std::sort(out.begin(), out.end(),

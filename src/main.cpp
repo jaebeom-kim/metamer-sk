@@ -17,7 +17,8 @@ static int usage() {
         "usage:\n"
         "  metamer-sk sketch -i <cds.fna> -o <out.msk> [-c <scaled=200>] [-k <9>]\n"
         "  metamer-sk compare <a.msk> <b.msk>\n"
-        "  metamer-sk profile -d <sketch_dir> -r <reads.fasta>\n"
+        "  metamer-sk index <sketch_dir> -o <db.mskdb>   (+ sanity report)\n"
+        "  metamer-sk profile -d <sketch_dir|db.mskdb> -r <reads.fa/fq[.gz]>\n"
         "     [--assign wta|em|backing|bem]\n"
         "                           key assignment: winner-take-all (default),\n"
         "                           EM per key, hard per-backing routing, or\n"
@@ -60,6 +61,69 @@ static int run_cli(int argc, char** argv) {
         s.save(out);
         std::fprintf(stderr, "sketched %zu keys (k=%d, c=%llu) -> %s\n",
                      s.keys.size(), k, (unsigned long long)scaled, out.c_str());
+        return 0;
+    }
+
+    if (cmd == "index") {
+        // metamer-sk index <sketch_dir> -o db.mskdb  (+ sanity report)
+        std::string dir, out;
+        for (int i = 2; i < argc; ++i) {
+            if (!std::strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
+            else if (argv[i][0] != '-') dir = argv[i];
+            else return usage();
+        }
+        if (dir.empty() || out.empty()) return usage();
+        msk::Profiler prof;
+        DIR* dp = opendir(dir.c_str());
+        if (!dp) { std::fprintf(stderr, "cannot open %s\n", dir.c_str()); return 1; }
+        std::vector<std::string> files;
+        while (dirent* e = readdir(dp)) {
+            std::string fn = e->d_name;
+            if (fn.size() > 4 && fn.substr(fn.size() - 4) == ".msk")
+                files.push_back(fn);
+        }
+        closedir(dp);
+        std::sort(files.begin(), files.end());
+        // sanity: sketch-size/CDS-length ratio outliers + duplicate key sets
+        std::vector<double> dens;
+        std::unordered_map<uint64_t, std::string> keyhash;
+        int warn = 0;
+        for (const auto& fn : files) {
+            msk::Sketch s = msk::Sketch::load(dir + "/" + fn);
+            std::string name = fn.substr(0, fn.size() - 4);
+            if (s.total_nt > 0)
+                dens.push_back(1e6 * s.keys.size() / s.total_nt);
+            uint64_t h = 1469598103934665603ULL;
+            for (uint64_t k : s.keys) h = (h ^ k) * 1099511628211ULL;
+            auto it = keyhash.find(h);
+            if (it != keyhash.end()) {
+                std::fprintf(stderr, "WARN duplicate sketch: %s == %s\n",
+                             name.c_str(), it->second.c_str());
+                ++warn;
+            } else keyhash.emplace(h, name);
+            prof.add_genome(name, s);
+        }
+        if (!dens.empty()) {
+            std::vector<double> sorted = dens;
+            std::sort(sorted.begin(), sorted.end());
+            double med = sorted[sorted.size() / 2];
+            size_t i = 0;
+            for (const auto& fn : files) {
+                if (i < dens.size() &&
+                    (dens[i] < 0.5 * med || dens[i] > 2.0 * med)) {
+                    std::fprintf(stderr,
+                                 "WARN sketch density outlier: %s "
+                                 "(%.1f keys/Mb vs median %.1f)\n",
+                                 fn.c_str(), dens[i], med);
+                    ++warn;
+                }
+                ++i;
+            }
+        }
+        prof.finalize();
+        prof.save_db(out);
+        std::fprintf(stderr, "indexed %zu genomes -> %s (%d warnings)\n",
+                     prof.names_.size(), out.c_str(), warn);
         return 0;
     }
 
@@ -108,18 +172,21 @@ static int run_cli(int argc, char** argv) {
         prof.variants_ = variants;
         prof.threads_ = threads;
         DIR* dp = opendir(dir.c_str());
-        if (!dp) { std::fprintf(stderr, "cannot open %s\n", dir.c_str()); return 1; }
-        std::vector<std::string> files;
-        while (dirent* e = readdir(dp)) {
-            std::string fn = e->d_name;
-            if (fn.size() > 4 && fn.substr(fn.size() - 4) == ".msk")
-                files.push_back(fn);
+        if (dp) {
+            std::vector<std::string> files;
+            while (dirent* e = readdir(dp)) {
+                std::string fn = e->d_name;
+                if (fn.size() > 4 && fn.substr(fn.size() - 4) == ".msk")
+                    files.push_back(fn);
+            }
+            closedir(dp);
+            std::sort(files.begin(), files.end());
+            for (const auto& fn : files)
+                prof.add_genome(fn.substr(0, fn.size() - 4),
+                                msk::Sketch::load(dir + "/" + fn));
+        } else {
+            prof.load_db(dir);  // single-file container (metamer-sk index)
         }
-        closedir(dp);
-        std::sort(files.begin(), files.end());
-        for (const auto& fn : files)
-            prof.add_genome(fn.substr(0, fn.size() - 4),
-                            msk::Sketch::load(dir + "/" + fn));
         prof.finalize();
         if (!genus_map.empty()) prof.load_genus_map(genus_map);
         std::fprintf(stderr, "DB: %zu genomes, %zu entries, %zu distinct keys\n",
