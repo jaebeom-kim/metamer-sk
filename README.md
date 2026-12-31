@@ -1,9 +1,15 @@
 # metamer-sk
 
-C++17 implementation of metamer FracMinHash sketching — the production port
-of the validated Python prototype in `../src/` (see `../results/REPORT.md`).
+C++17 implementation of metamer FracMinHash sketching for coding-ANI
+estimation and metagenomic profiling. A **metamer** is a k-mer that jointly
+encodes amino acids (for matching) and the underlying codons (for DNA-level
+Hamming distance): matching at the amino-acid level keeps sensitivity at low
+ANI, and the Hamming distance of the codon "backing" recovers nucleotide
+resolution. This is the production port of a validated Python prototype; the
+prototype, benchmarks, calibration data, and full reports live in the
+companion **metamer-sketch** research repo.
 
-**Scope (the honest bar — see `../notes/limitations.md` for evidence):**
+**Scope (the honest bar — evidence in metamer-sketch `notes/limitations.md`):**
 calibrated genome-vs-genome coding ANI **55–100**; read profiling of
 organisms with a reference relative at **≥ 75 coding ANI**, coverage
 **≥ ~0.2×**, rare-under-abundant congener ratios to **300:1** (1000:1 with
@@ -12,9 +18,9 @@ labels output uncalibrated; performance there is not claimed. (For
 comparison: sylph states ≥ ~94% ANI.)
 
 Pinned configuration: **M15-9** — amino-acid 9-mers over the 16-symbol
-reduced alphabet (groups QE, IV, ML, FYW; stop = X), 21/24-nt codon backing
-carried as payload. Matching is on the AA key; the FracMinHash hash is
-computed on the AA key only (co-sampling; the codon payload is used solely
+reduced alphabet (groups QE, IV, ML, FYW; stop = X), with the **27-nt codon
+backing** carried as payload. Matching is on the AA key; the FracMinHash hash
+is computed on the AA key only (co-sampling; the codon payload is used solely
 for Hamming comparison).
 
 ## Layout
@@ -27,6 +33,8 @@ for Hamming comparison).
 - `src/sketch.hpp` — FracMinHash (splitmix64 on the key, keep if
   hash ≤ 2⁶⁴/c), one canonical backing per key (numeric = lexicographic min),
   binary sketch format, sorted-merge compare.
+- `src/profile.hpp` — read profiler: assignment modes, calibration,
+  error correction, detection and rescue rules, conformal CIs.
 - `src/main.cpp` — CLI.
 - `tests/test_core.cpp` — hand-checked unit tests mirroring the Python ones.
 
@@ -42,11 +50,69 @@ cmake --build build -j
 
 ```
 metamer-sk sketch -i genome.cds.fna -o genome.msk [-c 200] [-k 9]
-metamer-sk compare a.msk b.msk     # TSV: n1 n2 shared containment mean_ham
-                                   #      persite_div pos1/2/3_frac
+metamer-sk compare a.msk b.msk       # TSV: n1 n2 shared containment mean_ham
+                                     #      persite_div pos1/2/3_frac
+metamer-sk index sketches/ -o db.mskdb   # single-file DB (+ sanity report:
+                                         # density outliers, duplicate sketches)
+metamer-sk profile -d db.mskdb -r reads.fq.gz --assign bem \
+    [--genus-map map.tsv] [-t N] [--err-rate EPS] > profile.tsv
 ```
 
-Gene calling is external (Prodigal `-p single -d`), as in the prototype.
+`-d` accepts either a directory of `.msk` sketches or a `db.mskdb` container.
+Reads may be FASTA or FASTQ, plain or gzipped. Gene calling for reference
+sketches is external (Prodigal/pyrodigal `-p single -d`), as in the
+prototype; translation-table-4 lineages are handled upstream during DB
+construction (see metamer-sketch `src/prodigal_table_select_pyro.py`).
+
+## Profile command
+
+Six-frame read scanning; λ̂ via ratio-of-multiplicities (mean-multiplicity
+fallback at high coverage); key assignment via
+`--assign wta|em|backing|bem` — winner-take-all (default), EM per key, hard
+per-backing routing, or **bem = EM per backing (recommended)**: each distinct
+DNA version of a key gets its own soft responsibilities, so reads from
+different organisms sharing an AA key can flow to different genomes; best
+rare-congener ANI and fewest false positives. Calibrated ANI (model B,
+M15-9), two-regime estimator (naive Hamming ANI when corrected containment
+≥ 0.8), read-side bias correction (`est_corr` column), and conformal 90% CIs
+stratified by evidence path baked in.
+
+**Detection rule (shipped):** `assigned ≥ 50 ∧ naive-ANI ≥ 75 ∧
+est_corr ≥ 75 ∧ (afrac ≥ 0.15 ∨ clear-wins ≥ 50)`. Clear wins are keys won
+strictly at Hamming ≤ 1, which rescues rare members hidden under abundant
+congeners (validated to 300:1). Tunable via `--min-assigned`, `--min-ani`,
+`--min-afrac`, `--min-clearwins`.
+
+**Taxonomic rescue hierarchy** (needs `--genus-map`, a 4-column TSV:
+`genome<TAB>genus<TAB>family<TAB>species`; the `level` column then reports
+`genome`/`species`/`genus`/`variant`):
+
+- *Species rows* pool all same-species reference genomes before gating
+  (pooled naive ≥ 80 ∧ clear-wins ≥ 5). This recovers organisms whose
+  evidence is split across many near-identical reference assemblies —
+  e.g. GTDB carries ~140 *E. coli* genomes, and no single one passes alone.
+- *Genus rows* rescue novel species of a known genus (same gate), with
+  family-echo suppression so one organism cannot surface echoes in sibling
+  genera or families.
+- *Variant rows* report hidden congeners under dominant detections from
+  unexplained secondary DNA backings: `est` is an upper bound (biased high
+  when the host is deeply covered), CIs intentionally NaN. Disable with
+  `--no-variants`.
+
+**Error correction and real data.** Read-error contamination of the Hamming
+signal is corrected via multiplicity stratification (disable with
+`--no-err-correction`). On real data with redundant references this internal
+estimate absorbs strain-vs-reference divergence and over-corrects (23×
+inflated on a Zymo mock run); for real samples, measure the run's error rate
+with a reference-free estimator (e.g. skiver) and pass it as
+`--err-rate <eps>`, which sets the correction to ε·p_syn directly.
+
+**Other.** `corr_cont` doubles as a gene-content readout (validated ±0.06):
+high ANI with low corr_cont means the organism lacks part of the reference's
+gene content (reduced genome / contamination), not that it is diverged.
+`--frame-filter N` (opt-in) skips read frames with > N stop codons for ~2×
+speed at a small accuracy cost. `-t N` threads the read scan
+(byte-identical output).
 
 ## Validation status
 
@@ -54,62 +120,22 @@ Gene calling is external (Prodigal `-p single -d`), as in the prototype.
 - Exact cross-validation vs the Python reference at c=1 on a real
   same-genus pair (1.37M vs 1.43M keys): all nine statistics identical
   to 6 decimals.
-- Performance (M1-class laptop, single thread): sketch a 2 Mb genome at
-  c=200 in ~0.1 s (37 KB sketch); compare two sketches in ~13 ms;
-  full-set (c=1) sketch+compare of a genome pair in 1.8 s vs 8.4 s for
-  the Python reference.
-
-## Profile command
-
-```
-metamer-sk profile -d <dir of .msk> -r reads.fasta > profile.tsv
-```
-
-Port of `../src/profile_metamers.py` + the production rules from the
-benchmark pushes: six-frame read scanning, λ̂ via ratio-of-multiplicities,
-key assignment via `--assign wta|em|backing|bem` — winner-take-all (default),
-EM per key, hard per-backing routing, or **bem = EM per backing
-(recommended)**: each distinct DNA version of a key gets its own soft
-responsibilities, so reads from different organisms sharing an AA key can
-flow to different genomes; best rare-congener ANI and fewest false positives
-(REPORT.md Pushes R/U/V),
-calibrated ANI (model B, M15-9), two-regime estimator (naive Hamming ANI when
-corrected containment ≥ 0.8), pre-registered detection rule
-(assigned ≥ 50 ∧ afrac ≥ 0.15 ∧ est-ANI ≥ 75), and the conformal 90% CI
-table from Push M baked in (`results/ci_table.tsv`).
-
-End-to-end validation on benchmark community s7 (400k reads vs all 3,274
-reference genomes): all 12 truth members detected, every 90% CI covers its
-truth (including a stand-in at true ANI ~81.7 where skani cannot align),
-background FPs removed by the ANI floor; estimates agree with the Python
-profiler within FracMinHash sampling error (hashes differ by design).
-Runtime: DB build 60 s for 3,274 genomes on 8 cores (Python: ~2.5 h);
-profiling 23 s single-threaded (Python: ~2.5 min).
-
-Additional profile options: `--genus-map <tsv>` (genome→genus; enables
-genus-level aggregated detections — `level` column: `genome`/`genus`/
-`variant`), `-t N` (threaded read scan, byte-identical), `--no-variants`,
-`--no-err-correction`, `--min-assigned`, `--min-ani`, `--min-afrac`,
-`--min-clearwins`. Reads may be FASTA or FASTQ, plain or gzipped.
-Detection rule: `assigned ≥ 50 ∧ naive-ANI ≥ 75 ∧ (afrac ≥ 0.15 ∨
-clear-wins ≥ 50)` — clear wins are keys won strictly at Hamming ≤ 1, which
-rescues rare members hidden under abundant congeners (validated to 300:1).
-`est_corr` is the read-side bias-corrected ANI; 90% CIs are conformal,
-stratified by evidence path (OVERNIGHT2-REPORT.md Phases 1–2).
-`corr_cont` doubles as a gene-content readout (validated ±0.06): high ANI
-with low corr_cont means the organism lacks part of the reference's gene
-content (reduced genome / contamination), not that it is diverged.
-`--frame-filter N` (opt-in) skips read frames with >N stop codons for ~2×
-speed at a small accuracy cost — see OVERNIGHT2-REPORT.md Phase 5 before
-enabling. **Variant
-rows** report hidden congeners under dominant detections from unexplained
-secondary DNA backings (Phase 3): est is an upper bound (biased high when
-the host is deeply covered), CIs intentionally NaN. Reference DB
-construction handles translation-table-4 lineages upstream
-(`../src/prodigal_table_select_pyro.py`); read-error contamination is
-corrected via multiplicity stratification (REPORT.md Pushes O/P/R/S).
+- Performance (M1-class laptop): sketch a 2 Mb genome at c=200 in ~0.1 s
+  (37 KB sketch); compare two sketches in ~13 ms; DB build 60 s for 3,274
+  genomes on 8 cores (Python: ~2.5 h); profiling a 400k-read community in
+  23 s single-threaded (Python: ~2.5 min).
+- End-to-end on benchmark community s7 (400k reads vs 3,274 reference
+  genomes): all 12 truth members detected, every 90% CI covers its truth
+  (including a stand-in at true ANI ~81.7 where skani cannot align).
+- 22-community head-to-head vs sylph (within the declared scope):
+  completeness 0.996 vs 0.700, purity 0.969 vs 1.000, abundance L1 0.270
+  vs 0.612.
+- Real data (Zymo mock, ERR2984773, 8.8M MiSeq reads): 8/8 bacteria
+  recovered, including the absent *S. aureus* detected via its nearest
+  reference relative at est. ANI 88.5 (literature ~88). Known limits
+  (quantified in the metamer-sketch reports): stand-in abundances
+  undercount, species-row λ̂ undercounts ~2×.
 
 ## Not yet implemented
 
-- Multi-threading; single-file sketch DB container; nearest-sibling ANI
-  column for genus-level rows.
+- Nearest-sibling ANI column for genus-level rows.
