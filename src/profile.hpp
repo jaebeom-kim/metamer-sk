@@ -116,34 +116,43 @@ public:
     int frame_max_stops_ = -1;  // >=0: skip frames with more stops (Phase 5)
     mutable long frames_scanned_ = 0, frames_skipped_ = 0;
     mutable double delta_estimated_ = 0;
-    std::vector<std::string> genus_;   // parallel to names_; "" = unknown
-    std::vector<std::string> family_;  // parallel to names_; "" = unknown
+    std::vector<std::string> genus_;    // parallel to names_; "" = unknown
+    std::vector<std::string> family_;   // parallel to names_; "" = unknown
+    std::vector<std::string> species_;  // parallel to names_; "" = unknown
 
-    // Load "genome<TAB>genus[<TAB>family]" map; call after all add_genome()s.
+    // Load "genome<TAB>genus[<TAB>family[<TAB>species]]" map.
     void load_genus_map(const std::string& path) {
-        std::unordered_map<std::string, std::pair<std::string, std::string>> m;
+        struct Lin { std::string g, fa, sp; };
+        std::unordered_map<std::string, Lin> m;
         std::ifstream in(path);
         if (!in) throw std::runtime_error("cannot open " + path);
         std::string line;
         while (std::getline(in, line)) {
-            auto t1 = line.find('\t');
-            if (t1 == std::string::npos) continue;
-            auto t2 = line.find('\t', t1 + 1);
-            std::string g = (t2 == std::string::npos)
-                                ? line.substr(t1 + 1)
-                                : line.substr(t1 + 1, t2 - t1 - 1);
-            std::string fa = (t2 == std::string::npos)
-                                 ? std::string()
-                                 : line.substr(t2 + 1);
-            m[line.substr(0, t1)] = {g, fa};
+            std::vector<std::string> c;
+            size_t p = 0;
+            while (true) {
+                auto q = line.find('\t', p);
+                c.push_back(line.substr(p, q == std::string::npos
+                                               ? std::string::npos : q - p));
+                if (q == std::string::npos) break;
+                p = q + 1;
+            }
+            if (c.size() < 2) continue;
+            Lin l;
+            l.g = c[1];
+            if (c.size() > 2) l.fa = c[2];
+            if (c.size() > 3) l.sp = c[3];
+            m[c[0]] = l;
         }
         genus_.assign(names_.size(), "");
         family_.assign(names_.size(), "");
+        species_.assign(names_.size(), "");
         for (size_t g = 0; g < names_.size(); ++g) {
             auto it = m.find(names_[g]);
             if (it != m.end()) {
-                genus_[g] = it->second.first;
-                family_[g] = it->second.second;
+                genus_[g] = it->second.g;
+                family_[g] = it->second.fa;
+                species_[g] = it->second.sp;
             }
         }
     }
@@ -751,6 +760,68 @@ public:
             detected[g] = true;
             mass_total += r.abundance;
             out.push_back(std::move(r));
+        }
+
+        // species-level aggregation (real-data finding, Zymo E. coli): when a
+        // species has MANY reference assemblies, bem splits a present
+        // organism's evidence across them and no single genome passes the
+        // gates. Pool sub-threshold candidates per species (no afrac
+        // requirement — splitting is exactly what destroys afrac) and emit a
+        // species row via the best representative. Pool semantics: assigned/
+        // cw/hamming sums are per-organism evidence (responsibilities sum,
+        // no double count); sketch/matched taken from the representative.
+        if (!species_.empty()) {
+            // suppress at GENUS level: a detected congener explains sibling-
+            // species echoes (Listeria _B detected -> no _D species row); a
+            // split species with NO congener detected (Zymo E. coli) rescues.
+            std::unordered_map<std::string, bool> sgenus_detected;
+            for (size_t g = 0; g < ng; ++g)
+                if (detected[g] && !genus_[g].empty())
+                    sgenus_detected[genus_[g]] = true;
+            std::unordered_map<std::string, std::vector<size_t>> scand;
+            for (size_t g = 0; g < ng; ++g) {
+                if (detected[g] || species_[g].empty()) continue;
+                if (sgenus_detected.count(genus_[g])) continue;
+                if (matched[g] < 20 || assigned[g] < 1) continue;
+                double ham_c = hamsum_m2p[g]
+                    + std::max(hamsum_m1[g] - delta * nm1[g] * 3.0 * k_, 0.0);
+                double div_g = ham_c / std::max(assigned[g] * 3.0 * k_, 1e-9);
+                if (100.0 * (1.0 - div_g) < min_naive_) continue;
+                scand[species_[g]].push_back(g);
+            }
+            for (auto& kv : scand) {
+                if (kv.second.size() < 2) continue;  // pooling needs splitting
+                Pool p;
+                size_t best = kv.second.front();
+                int cwsum = 0;
+                for (size_t g : kv.second) {
+                    p.assigned += assigned[g]; p.nm1 += nm1[g]; p.nm2p += nm2p[g];
+                    p.hm1 += hamsum_m1[g]; p.hm2p += hamsum_m2p[g];
+                    p.n1 += n1[g]; p.n2 += n2[g]; p.msum += multsum[g];
+                    cwsum += clearwins[g];
+                    if (assigned[g] > assigned[best]) best = g;
+                }
+                p.matched = matched[best];
+                p.sketch = gsketch_[best];
+                p.total_nt = gtotal_nt_[best];
+                if (p.assigned < min_assigned_) continue;
+                GenomeResult r = make_result(
+                    p, "species:" + kv.first + "|" + names_[best], "species",
+                    true);
+                if (std::isnan(r.cal)) continue;
+                r.clearwins = cwsum;
+                // same quality gate family as genus rescue
+                if (r.naive < 80.0 || r.clearwins < 5) continue;
+                // abundance: splitting wrecks per-genome multiplicities, but
+                // the organism's coverage is (total copies won by the species)
+                // over its distinct keys (representative's matched count).
+                double lam_sp = p.msum / std::max(p.matched, 1);
+                r.lambda = lam_sp;
+                r.abundance = lam_sp * static_cast<double>(r.total_nt);
+                detected[best] = true;  // suppresses genus rescue for this genus
+                mass_total += r.abundance;
+                out.push_back(std::move(r));
+            }
         }
 
         // genus-level aggregation (Push I semantics): sub-threshold candidates
