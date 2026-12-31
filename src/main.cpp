@@ -137,6 +137,7 @@ static int run_cli(int argc, char** argv) {
         bool variants = true;
         int threads = 1;
         int frame_max_stops = -1;
+        double err_rate = -1.0;
         for (int i = 2; i < argc; ++i) {
             if (!std::strcmp(argv[i], "-d") && i + 1 < argc) dir = argv[++i];
             else if (!std::strcmp(argv[i], "-r") && i + 1 < argc) reads = argv[++i];
@@ -154,6 +155,8 @@ static int run_cli(int argc, char** argv) {
                 threads = std::atoi(argv[++i]);
             else if (!std::strcmp(argv[i], "--frame-filter") && i + 1 < argc)
                 frame_max_stops = std::atoi(argv[++i]);
+            else if (!std::strcmp(argv[i], "--err-rate") && i + 1 < argc)
+                err_rate = std::atof(argv[++i]);
             else if (!std::strcmp(argv[i], "--assign") && i + 1 < argc)
                 assign = argv[++i];
             else if (!std::strcmp(argv[i], "--genus-map") && i + 1 < argc)
@@ -175,6 +178,7 @@ static int run_cli(int argc, char** argv) {
         prof.variants_ = variants;
         prof.threads_ = threads;
         prof.frame_max_stops_ = frame_max_stops;
+        prof.err_rate_ = err_rate;
         DIR* dp = opendir(dir.c_str());
         if (dp) {
             std::vector<std::string> files;

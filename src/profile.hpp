@@ -105,6 +105,11 @@ class Profiler {
 public:
     int k_ = 9;
     bool err_correct_ = true;
+    // If >= 0: per-base substitution error rate from an external estimator
+    // (e.g. skiver); delta is then eps * p_syn(0.271) instead of the internal
+    // multiplicity stratification — which on real data with redundant
+    // references absorbs strain-vs-reference divergence (Zymo: 23x inflation).
+    double err_rate_ = -1.0;
     enum class Assign { WTA, EM, BACKING, BEM };
     Assign assign_ = Assign::WTA;
     int min_assigned_ = DET_MIN_ASSIGNED;
@@ -667,6 +672,8 @@ public:
             }
         }
         double delta = (dden > 0 && err_correct_) ? std::max(dnum / dden, 0.0) : 0.0;
+        if (err_rate_ >= 0.0 && err_correct_)
+            delta = err_rate_ * 0.271;  // p_syn: group-preserving fraction
         delta_estimated_ = delta;
 
         // shared result math over pooled raw statistics
