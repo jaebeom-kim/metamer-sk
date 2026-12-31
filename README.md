@@ -3,6 +3,14 @@
 C++17 implementation of metamer FracMinHash sketching — the production port
 of the validated Python prototype in `../src/` (see `../results/REPORT.md`).
 
+**Scope (the honest bar — see `../notes/limitations.md` for evidence):**
+calibrated genome-vs-genome coding ANI **55–100**; read profiling of
+organisms with a reference relative at **≥ 75 coding ANI**, coverage
+**≥ ~0.2×**, rare-under-abundant congener ratios to **300:1** (1000:1 with
+the c=100 configuration). Outside these bounds the tool refuses to report or
+labels output uncalibrated; performance there is not claimed. (For
+comparison: sylph states ≥ ~94% ANI.)
+
 Pinned configuration: **M15-9** — amino-acid 9-mers over the 16-symbol
 reduced alphabet (groups QE, IV, ML, FYW; stop = X), 21/24-nt codon backing
 carried as payload. Matching is on the AA key; the FracMinHash hash is
