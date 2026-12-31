@@ -116,23 +116,35 @@ public:
     int frame_max_stops_ = -1;  // >=0: skip frames with more stops (Phase 5)
     mutable long frames_scanned_ = 0, frames_skipped_ = 0;
     mutable double delta_estimated_ = 0;
-    std::vector<std::string> genus_;  // parallel to names_; "" = unknown
+    std::vector<std::string> genus_;   // parallel to names_; "" = unknown
+    std::vector<std::string> family_;  // parallel to names_; "" = unknown
 
-    // Load "genome<TAB>genus" map; call after all add_genome()s.
+    // Load "genome<TAB>genus[<TAB>family]" map; call after all add_genome()s.
     void load_genus_map(const std::string& path) {
-        std::unordered_map<std::string, std::string> m;
+        std::unordered_map<std::string, std::pair<std::string, std::string>> m;
         std::ifstream in(path);
         if (!in) throw std::runtime_error("cannot open " + path);
         std::string line;
         while (std::getline(in, line)) {
-            auto tab = line.find('\t');
-            if (tab != std::string::npos)
-                m[line.substr(0, tab)] = line.substr(tab + 1);
+            auto t1 = line.find('\t');
+            if (t1 == std::string::npos) continue;
+            auto t2 = line.find('\t', t1 + 1);
+            std::string g = (t2 == std::string::npos)
+                                ? line.substr(t1 + 1)
+                                : line.substr(t1 + 1, t2 - t1 - 1);
+            std::string fa = (t2 == std::string::npos)
+                                 ? std::string()
+                                 : line.substr(t2 + 1);
+            m[line.substr(0, t1)] = {g, fa};
         }
         genus_.assign(names_.size(), "");
+        family_.assign(names_.size(), "");
         for (size_t g = 0; g < names_.size(); ++g) {
             auto it = m.find(names_[g]);
-            if (it != m.end()) genus_[g] = it->second;
+            if (it != m.end()) {
+                genus_[g] = it->second.first;
+                family_[g] = it->second.second;
+            }
         }
     }
     std::vector<std::string> names_;
@@ -657,7 +669,8 @@ public:
             uint64_t total_nt = 0;
         };
         auto make_result = [&](const Pool& p, const std::string& name,
-                               const std::string& level) -> GenomeResult {
+                               const std::string& level,
+                               bool enforce_est_floor) -> GenomeResult {
             GenomeResult r;  // r.cal NaN marks rejection
             r.name = name;
             r.level = level;
@@ -690,6 +703,14 @@ public:
             if (std::isnan(r.cal)) return r;
             r.est = (!std::isnan(r.corr_cont) && r.corr_cont >= 0.8) ? r.naive : r.cal;
             r.est_corr = bias_correct(r.est);
+            // scope bar (notes/limitations.md): calibrated detections require
+            // the CORRECTED estimate >= the ANI floor too; the naive-only
+            // floor admitted deep-homology/family-echo rows whose own
+            // calibration says <75 (the entire measured purity cost).
+            if (enforce_est_floor && r.est_corr < min_naive_) {
+                r.cal = NAN;  // rejection marker
+                return r;
+            }
             bool afrac_ok = static_cast<double>(p.assigned)
                                 / std::max(p.matched, 1) >= DET_MIN_AFRAC;
             CiRow ci = ci_lookup(r.est_corr, r.assigned, afrac_ok);
@@ -724,7 +745,7 @@ public:
                 assigned[g] / std::max(matched[g], 1) >= min_afrac_;
             bool clearwin_ok = clearwins[g] >= min_clearwins_;
             if (!afrac_ok && !clearwin_ok) continue;
-            GenomeResult r = make_result(pool_of(g), names_[g], "genome");
+            GenomeResult r = make_result(pool_of(g), names_[g], "genome", true);
             if (std::isnan(r.cal)) continue;
             r.clearwins = clearwins[g];
             detected[g] = true;
@@ -737,13 +758,22 @@ public:
         // assigned-key threshold.
         if (!genus_.empty()) {
             std::unordered_map<std::string, bool> genus_detected;
+            std::unordered_map<std::string, bool> family_detected;
             for (size_t g = 0; g < ng; ++g)
-                if (detected[g] && !genus_[g].empty())
-                    genus_detected[genus_[g]] = true;
+                if (detected[g]) {
+                    if (!genus_[g].empty()) genus_detected[genus_[g]] = true;
+                    if (!family_[g].empty()) family_detected[family_[g]] = true;
+                }
             std::unordered_map<std::string, std::vector<size_t>> cands;
             for (size_t g = 0; g < ng; ++g) {
                 if (detected[g] || genus_[g].empty()) continue;
                 if (genus_detected.count(genus_[g])) continue;
+                // family-echo suppression: if a genome of the same FAMILY is
+                // already detected, this genus's sub-threshold signal is
+                // explained by that relative — do not rescue (the s11-class
+                // true rescue has no detected family relative).
+                if (!family_[g].empty() && family_detected.count(family_[g]))
+                    continue;
                 if (matched[g] < 20 || assigned[g] < 1) continue;
                 if (assigned[g] / std::max(matched[g], 1) < min_afrac_) continue;
                 // same error-corrected divergence as the genome-level path
@@ -767,9 +797,13 @@ public:
                 p.total_nt = gtotal_nt_[best];
                 if (p.assigned < min_assigned_) continue;
                 GenomeResult r = make_result(
-                    p, "genus:" + kv.first + "|" + names_[best], "genus");
+                    p, "genus:" + kv.first + "|" + names_[best], "genus", false);
                 if (std::isnan(r.cal)) continue;
                 for (size_t g : kv.second) r.clearwins += clearwins[g];
+                // genus-rescue quality gate: deep-homology background pools
+                // at naive ~75-77 with ~0 clear wins; the validated true
+                // rescue (s11 Mycoplasmopsis) sits at naive 85.5 / cw 13.
+                if (r.naive < 80.0 || r.clearwins < 5) continue;
                 mass_total += r.abundance;
                 out.push_back(std::move(r));
             }
