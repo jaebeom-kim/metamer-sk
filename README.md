@@ -28,11 +28,15 @@ for Hamming comparison).
 - `src/codon.hpp` — genetic code + reduced-alphabet tables (semantics
   identical to the Python prototype; cross-validated).
 - `src/extract.hpp` — CDS and six-frame scanning; metamer = 36-bit packed key
-  (4 bits/residue) + 54-bit packed backing (2 bits/nt); reset-on-N;
-  packed-backing Hamming (XOR + popcount) incl. per-codon-position masks.
+  (4 bits/residue) + 27-bit Metabuli-relative codon-index backing (3 bits per
+  residue); reset-on-N; backing Hamming decodes the codon indices with the AA key.
 - `src/sketch.hpp` — FracMinHash (splitmix64 on the key, keep if
-  hash ≤ 2⁶⁴/c), one canonical backing per key (numeric = lexicographic min),
-  binary sketch format, sorted-merge compare.
+  hash ≤ 2⁶⁴/c), binary sketch format, sorted-merge compare. Default sketches
+  keep one nucleotide-lexicographic minimum backing per key. `--multi` keeps
+  each distinct backing for every sampled key and compares each shared key by
+  its minimum backing-pair Hamming distance. Multi-backing sketches are for
+  genome-pair comparison; `index` and `profile` currently accept single-backing
+  sketches only.
 - `src/profile.hpp` — read profiler: assignment modes, calibration,
   error correction, detection and rescue rules, conformal CIs.
 - `src/main.cpp` — CLI.
@@ -49,7 +53,7 @@ cmake --build build -j
 ## Usage
 
 ```
-metamer-sk sketch -i genome.cds.fna -o genome.msk [-c 200] [-k 9]
+metamer-sk sketch -i genome.cds.fna -o genome.msk [-c 200] [-k 9] [--multi]
 metamer-sk compare a.msk b.msk       # TSV: n1 n2 shared containment mean_ham
                                      #      persite_div pos1/2/3_frac
 metamer-sk index sketches/ -o db.mskdb   # single-file DB (+ sanity report:

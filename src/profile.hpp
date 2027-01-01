@@ -226,6 +226,8 @@ public:
             s.total_nt = tnt;
             s.keys.resize(nk);
             s.backings.resize(nk);
+            s.offsets.resize(nk + 1);
+            for (size_t i = 0; i <= nk; ++i) s.offsets[i] = static_cast<uint32_t>(i);
             if (std::fread(s.keys.data(), 8, nk, f) != nk
                 || std::fread(s.backings.data(), 4, nk, f) != nk)
                 throw std::runtime_error("truncated DB");
@@ -235,6 +237,11 @@ public:
     }
 
     void add_genome(const std::string& name, const Sketch& s) {
+        if (s.offsets.size() != s.keys.size() + 1)
+            throw std::runtime_error("sketch has invalid backing offsets: " + name);
+        for (size_t i = 0; i < s.keys.size(); ++i)
+            if (s.offsets[i + 1] - s.offsets[i] != 1)
+                throw std::runtime_error("multi-backing sketches are not supported by profile/index: " + name);
         if (names_.empty()) { k_ = s.k; scaled_ = s.scaled; }
         else if (s.k != k_) throw std::runtime_error("k mismatch in DB");
         else if (s.scaled != scaled_)
@@ -245,7 +252,7 @@ public:
         gsketch_.push_back(s.keys.size());
         for (size_t i = 0; i < s.keys.size(); ++i) {
             ekey_.push_back(s.keys[i]);
-            eback_.push_back(s.backings[i]);
+            eback_.push_back(s.backings[s.offsets[i]]);
             egid_.push_back(gid);
         }
     }

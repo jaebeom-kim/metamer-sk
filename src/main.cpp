@@ -15,7 +15,8 @@ static int usage() {
     std::fprintf(stderr,
         "metamer-sk — metamer FracMinHash sketching (M15-9 configuration)\n"
         "usage:\n"
-        "  metamer-sk sketch -i <cds.fna> -o <out.msk> [-c <scaled=200>] [-k <9>]\n"
+        "  metamer-sk sketch -i <cds.fna> -o <out.msk> [-c <scaled=200>] [-k <9>] [--multi]\n"
+        "                           --multi stores every distinct backing per sampled key\n"
         "  metamer-sk compare <a.msk> <b.msk>\n"
         "  metamer-sk index <sketch_dir> -o <db.mskdb>   (+ sanity report)\n"
         "  metamer-sk profile -d <sketch_dir|db.mskdb> -r <reads.fa/fq[.gz]>\n"
@@ -49,15 +50,19 @@ static int run_cli(int argc, char** argv) {
         std::string in, out;
         uint64_t scaled = 200;
         int k = 9;
-        for (int i = 2; i + 1 < argc; i += 2) {
+        bool multi = false;
+        for (int i = 2; i < argc;) {
+            if (!std::strcmp(argv[i], "--multi")) { multi = true; ++i; continue; }
+            if (i + 1 >= argc) return usage();
             if (!std::strcmp(argv[i], "-i")) in = argv[i + 1];
             else if (!std::strcmp(argv[i], "-o")) out = argv[i + 1];
             else if (!std::strcmp(argv[i], "-c")) scaled = std::strtoull(argv[i + 1], nullptr, 10);
             else if (!std::strcmp(argv[i], "-k")) k = std::atoi(argv[i + 1]);
             else return usage();
+            i += 2;
         }
         if (in.empty() || out.empty() || k < 2 || k > 10) return usage();
-        msk::Sketch s = msk::sketch_cds(in, k, scaled);
+        msk::Sketch s = msk::sketch_cds(in, k, scaled, multi);
         s.save(out);
         std::fprintf(stderr, "sketched %zu keys (k=%d, c=%llu) -> %s\n",
                      s.keys.size(), k, (unsigned long long)scaled, out.c_str());
