@@ -6,9 +6,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 #include "extract.hpp"
@@ -74,73 +76,111 @@ struct Sketch {
     }
 };
 
-// Build a sketch from a (multi-)FASTA of stranded CDS sequences.
-inline Sketch sketch_cds(const std::string& fasta_path, int k, uint64_t scaled,
-                         bool multi = false, int threads = 1) {
+namespace detail {
+
+template <bool KeepAll>
+Sketch sketch_cds_impl(const std::string& fasta_path, int k, uint64_t scaled, int threads) {
     const uint64_t thresh = (scaled <= 1) ? ~0ULL : ~0ULL / scaled;
-    std::unordered_map<uint64_t, std::vector<uint32_t>> by_key;
-    std::vector<std::string> seqs;
-    uint64_t total_nt = 0;
-    read_fasta(fasta_path, [&](const std::string&, const std::string& seq) {
-        total_nt += seq.size();
-        seqs.push_back(seq);
-    });
-    const int T = std::max(1, threads);
-    using KeyMap = std::unordered_map<uint64_t, std::vector<uint32_t>>;
-    std::vector<KeyMap> local(T);
-#pragma omp parallel num_threads(T)
-    {
-        auto& map = local[omp_get_thread_num()];
-#pragma omp for schedule(dynamic,1)
-        for (size_t si = 0; si < seqs.size(); ++si) {
-            scan_cds(seqs[si], k, [&](uint64_t key, uint64_t back) {
-                if (splitmix64(key) > thresh) return;
-                auto& variants = map[key];
-                const uint32_t packed = static_cast<uint32_t>(back);
-                if (variants.empty()) variants.push_back(packed);
-                else if (!multi) {
-                    if (packed < variants[0]) variants[0] = packed;
-                } else if (std::find(variants.begin(), variants.end(), packed) == variants.end()) {
-                    variants.push_back(packed);
-                }
-            });
+    using KeyBacking = std::conditional_t<KeepAll, std::vector<uint32_t>, uint32_t>;
+    std::unordered_map<uint64_t, KeyBacking> by_key;
+    auto add = [&](uint64_t key, uint32_t backing) {
+        if constexpr (KeepAll) {
+            auto& variants = by_key[key];
+            if (std::find(variants.begin(), variants.end(), backing) == variants.end())
+                variants.push_back(backing);
+        } else {
+            auto [it, inserted] = by_key.try_emplace(key, backing);
+            if (!inserted) it->second = std::min(it->second, backing);
         }
-    }
-    // Merge in thread-index order. Single-mode minimum is associative; for
-    // multi mode, deduplication plus the numeric sort below makes bytes
-    // independent of OpenMP scheduling.
-    for (int t = 0; t < T; ++t)
-        for (const auto& kv : local[t]) {
-            auto& dst = by_key[kv.first];
-            if (!multi) {
-                if (dst.empty()) dst.push_back(kv.second[0]);
-                else dst[0] = std::min(dst[0], kv.second[0]);
-            } else {
-                for (uint32_t backing : kv.second)
-                    if (std::find(dst.begin(), dst.end(), backing) == dst.end())
-                        dst.push_back(backing);
-            }
-        }
-    for (auto& map : local) KeyMap().swap(map);
+    };
+    auto scan = [&](const std::string& seq, auto&& emit) {
+        scan_cds(seq, k, [&](uint64_t key, uint64_t backing) {
+            if (splitmix64(key) <= thresh)
+                emit(key, static_cast<uint32_t>(backing));
+        });
+    };
+
     Sketch s;
     s.k = k;
     s.scaled = scaled;
-    s.total_nt = total_nt;
-    s.multi = multi;
+    s.multi = KeepAll;
+#ifndef _OPENMP
+    threads = 1;
+#endif
+    if (threads <= 1) {
+        read_fasta(fasta_path, [&](const std::string&, const std::string& seq) {
+            s.total_nt += seq.size();
+            scan(seq, add);
+        });
+    } else {
+        // Buffer sampled records from one batch, then merge into a single
+        // map. Minimum and union both give the same result in any order.
+        read_fasta_batches(fasta_path, [&](const std::vector<std::string>& seqs) {
+            struct Block {
+                std::vector<std::pair<uint64_t, uint32_t>> sampled;
+                uint64_t total_nt = 0;
+                std::exception_ptr error;
+            };
+            constexpr size_t records_per_block = 16;
+            const size_t blocks = (seqs.size() + records_per_block - 1) / records_per_block;
+            const int workers = std::min(threads, static_cast<int>(blocks));
+            std::vector<Block> batch(blocks);
+#pragma omp parallel for schedule(dynamic,1) num_threads(workers) if(workers > 1)
+            for (size_t b = 0; b < blocks; ++b) {
+                auto& block = batch[b];
+                try {
+                    const size_t begin = b * records_per_block;
+                    const size_t end = std::min(seqs.size(), begin + records_per_block);
+                    for (size_t i = begin; i < end; ++i) {
+                        block.total_nt += seqs[i].size();
+                        scan(seqs[i], [&](uint64_t key, uint32_t backing) {
+                            block.sampled.emplace_back(key, backing);
+                        });
+                    }
+                } catch (...) {
+                    block.error = std::current_exception();
+                }
+            }
+            for (const auto& block : batch) {
+                if (block.error) std::rethrow_exception(block.error);
+                s.total_nt += block.total_nt;
+                for (const auto& [key, backing] : block.sampled) add(key, backing);
+            }
+        });
+    }
+
+    size_t n_backings = KeepAll ? 0 : by_key.size();
     s.keys.reserve(by_key.size());
-    for (auto& kv : by_key) s.keys.push_back(kv.first);
+    for (const auto& [key, backing] : by_key) {
+        s.keys.push_back(key);
+        if constexpr (KeepAll) n_backings += backing.size();
+    }
+    if (n_backings > UINT32_MAX)
+        throw std::runtime_error("too many backing variants for 32-bit offsets");
     std::sort(s.keys.begin(), s.keys.end());
+    s.backings.reserve(n_backings);
     s.offsets.reserve(s.keys.size() + 1);
     s.offsets.push_back(0);
     for (uint64_t key : s.keys) {
-        auto& variants = by_key[key];
-        std::sort(variants.begin(), variants.end());
-        s.backings.insert(s.backings.end(), variants.begin(), variants.end());
-        if (s.backings.size() > UINT32_MAX)
-            throw std::runtime_error("too many backing variants for 32-bit offsets");
+        auto& backing = by_key.at(key);
+        if constexpr (KeepAll) {
+            std::sort(backing.begin(), backing.end());
+            s.backings.insert(s.backings.end(), backing.begin(), backing.end());
+        } else {
+            s.backings.push_back(backing);
+        }
         s.offsets.push_back(static_cast<uint32_t>(s.backings.size()));
     }
     return s;
+}
+
+}  // namespace detail
+
+// Build a sketch from a FASTA of stranded CDS sequences.
+inline Sketch sketch_cds(const std::string& fasta_path, int k, uint64_t scaled,
+                         bool multi = false, int threads = 1) {
+    return multi ? detail::sketch_cds_impl<true>(fasta_path, k, scaled, threads)
+                 : detail::sketch_cds_impl<false>(fasta_path, k, scaled, threads);
 }
 
 struct CompareResult {
