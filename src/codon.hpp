@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace msk {
 
@@ -81,6 +82,59 @@ inline const std::array<int8_t, 64>& codon2group() {
         return t;
     }();
     return table;
+}
+
+// Metabuli's reduced-alphabet codon order. A backing stores the index in
+// this per-group list (3 bits), not the raw 6-bit nucleotide codon.
+inline const std::array<std::array<uint8_t, 8>, 16>& group_codons() {
+    static const std::array<std::array<uint8_t, 8>, 16> t = [] {
+        std::array<std::array<uint8_t, 8>, 16> x{};
+        const std::array<std::vector<std::string>, 16> lists = {{
+            {"GCT","GCC","GCA","GCG"}, {"TGT","TGC"},
+            {"GAT","GAC"}, {"CAA","CAG","GAA","GAG"},
+            {"TTT","TTC","TAT","TAC","TGG"}, {"GGT","GGC","GGA","GGG"},
+            {"CAT","CAC"}, {"ATT","ATC","ATA","GTT","GTC","GTA","GTG"},
+            {"AAA","AAG"}, {"ATG","TTA","TTG","CTT","CTC","CTA","CTG"},
+            {"AAT","AAC"}, {"CCT","CCC","CCA","CCG"},
+            {"CGT","CGC","CGA","CGG","AGA","AGG"},
+            {"TCT","TCC","TCA","TCG","AGT","AGC"},
+            {"ACT","ACC","ACA","ACG"}, {"TAA","TAG","TGA"}
+        }};
+        for (size_t g = 0; g < lists.size(); ++g)
+            for (size_t i = 0; i < lists[g].size(); ++i) {
+                const auto& c = lists[g][i];
+                x[g][i] = static_cast<uint8_t>((nt2code(c[0]) << 4) |
+                                               (nt2code(c[1]) << 2) | nt2code(c[2]));
+            }
+        return x;
+    }();
+    return t;
+}
+
+inline const std::array<uint8_t, 64>& codon2index() {
+    static const std::array<uint8_t, 64> t = [] {
+        std::array<uint8_t, 64> x{};
+        const std::array<std::vector<std::string>, 16> lists = {{
+            {"GCT","GCC","GCA","GCG"}, {"TGT","TGC"},
+            {"GAT","GAC"}, {"CAA","CAG","GAA","GAG"},
+            {"TTT","TTC","TAT","TAC","TGG"}, {"GGT","GGC","GGA","GGG"},
+            {"CAT","CAC"}, {"ATT","ATC","ATA","GTT","GTC","GTA","GTG"},
+            {"AAA","AAG"}, {"ATG","TTA","TTG","CTT","CTC","CTA","CTG"},
+            {"AAT","AAC"}, {"CCT","CCC","CCA","CCG"},
+            {"CGT","CGC","CGA","CGG","AGA","AGG"},
+            {"TCT","TCC","TCA","TCG","AGT","AGC"},
+            {"ACT","ACC","ACA","ACG"}, {"TAA","TAG","TGA"}
+        }};
+        for (size_t g = 0; g < lists.size(); ++g)
+            for (size_t i = 0; i < lists[g].size(); ++i) {
+                const auto& c = lists[g][i];
+                const uint8_t packed = static_cast<uint8_t>((nt2code(c[0]) << 4) |
+                    (nt2code(c[1]) << 2) | nt2code(c[2]));
+                x[packed] = static_cast<uint8_t>(i);
+            }
+        return x;
+    }();
+    return t;
 }
 
 }  // namespace msk

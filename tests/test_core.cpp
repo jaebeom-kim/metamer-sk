@@ -66,15 +66,16 @@ int main() {
         scan_cds("ATGGCTCGT", 3, [&](uint64_t k, uint64_t b) { k1 = k; b1 = b; });
         scan_cds("ATGGCCCGC", 3, [&](uint64_t k, uint64_t b) { k2 = k; b2 = b; });
         assert(k1 == k2);  // same AA groups (L A R)
-        assert(backing_hamming(b1, b2, 3) == 2);
-        assert(backing_hamming_pos(b1, b2, 3, 0) == 0);
-        assert(backing_hamming_pos(b1, b2, 3, 1) == 0);
-        assert(backing_hamming_pos(b1, b2, 3, 2) == 2);
+        assert(backing_hamming(k1, b1, b2, 3) == 2);
+        assert(backing_hamming_pos(k1, b1, b2, 3, 0) == 0);
+        assert(backing_hamming_pos(k1, b1, b2, 3, 1) == 0);
+        assert(backing_hamming_pos(k1, b1, b2, 3, 2) == 2);
         // positions 1 vs 3: ATGGCTCGT vs ATGACTAGT -> 2 mismatches at pos 1
         uint64_t b3 = 0;
-        scan_cds("ATGACTAGT", 3, [&](uint64_t, uint64_t b) { b3 = b; });
-        assert(backing_hamming(b1, b3, 3) == 2);
-        assert(backing_hamming_pos(b1, b3, 3, 0) == 2);
+        uint64_t k3 = 0;
+        scan_cds("ATGACTAGT", 3, [&](uint64_t k, uint64_t b) { k3 = k; b3 = b; });
+        assert(backing_hamming(k1, b1, b3, 3) == 2);
+        assert(backing_hamming_pos(k1, b1, b3, 3, 0) == 2);
     }
 
     // six-frame: forward frame 0 gives LAR; rc(ATGGCTCGT)=ACGAGCCAT -> TSH
@@ -109,7 +110,7 @@ int main() {
         // verify against brute force instead of hand count:
         long long ham = 0;
         for (size_t i = 0; i < a.keys.size(); ++i)
-            ham += backing_hamming(a.backings[i], b.backings[i], 3);
+            ham += backing_hamming(a.keys[i], a.backings[i], b.backings[i], 3);
         assert(static_cast<double>(ham) / r.shared == r.mean_ham);
         assert(r.pos_frac[2] == 1.0);       // all mismatches at codon position 3
     }

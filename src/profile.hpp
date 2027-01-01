@@ -165,7 +165,8 @@ public:
     std::vector<uint64_t> gtotal_nt_;
     std::vector<size_t> gsketch_;
     // flat index sorted by key
-    std::vector<uint64_t> ekey_, eback_;
+    std::vector<uint64_t> ekey_;
+    std::vector<uint32_t> eback_;
     std::vector<uint32_t> egid_;
     // unique keys + offsets
     std::vector<uint64_t> ukey_;
@@ -175,7 +176,7 @@ public:
 
     // Single-file DB container: "MSKDB1", k, scaled, n_genomes, then per
     // genome {name_len, name, total_nt, n_keys, keys[], backings[]}.
-    static constexpr uint64_t DB_MAGIC = 0x4D534B4442310000ULL;
+    static constexpr uint64_t DB_MAGIC = 0x4D534B4442320000ULL;
 
     void save_db(const std::string& path) const {
         FILE* f = std::fopen(path.c_str(), "wb");
@@ -184,7 +185,7 @@ public:
                            names_.size()};
         bool ok = std::fwrite(hdr, 8, 4, f) == 4;
         // entries are stored sorted globally; regroup per genome for writing
-        std::vector<std::vector<std::pair<uint64_t, uint64_t>>> per(names_.size());
+        std::vector<std::vector<std::pair<uint64_t, uint32_t>>> per(names_.size());
         for (size_t i = 0; i < ekey_.size(); ++i)
             per[egid_[i]].emplace_back(ekey_[i], eback_[i]);
         for (size_t g = 0; g < names_.size(); ++g) {
@@ -197,7 +198,7 @@ public:
                 ok = ok && std::fwrite(&kb.first, 8, 1, f) == 1;
             }
             for (const auto& kb : per[g]) {
-                ok = ok && std::fwrite(&kb.second, 8, 1, f) == 1;
+                ok = ok && std::fwrite(&kb.second, 4, 1, f) == 1;
             }
         }
         ok = (std::fclose(f) == 0) && ok;
@@ -226,7 +227,7 @@ public:
             s.keys.resize(nk);
             s.backings.resize(nk);
             if (std::fread(s.keys.data(), 8, nk, f) != nk
-                || std::fread(s.backings.data(), 8, nk, f) != nk)
+                || std::fread(s.backings.data(), 4, nk, f) != nk)
                 throw std::runtime_error("truncated DB");
             add_genome(name, s);
         }
@@ -254,7 +255,8 @@ public:
         for (size_t i = 0; i < order.size(); ++i) order[i] = i;
         std::sort(order.begin(), order.end(),
                   [&](size_t a, size_t b) { return ekey_[a] < ekey_[b]; });
-        std::vector<uint64_t> k2(ekey_.size()), b2(ekey_.size());
+        std::vector<uint64_t> k2(ekey_.size());
+        std::vector<uint32_t> b2(eback_.size());
         std::vector<uint32_t> g2(ekey_.size());
         for (size_t i = 0; i < order.size(); ++i) {
             k2[i] = ekey_[order[i]];
@@ -378,7 +380,7 @@ public:
             for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
                 int h = 1 << 30;
                 for (const auto& p : v)
-                    h = std::min(h, backing_hamming(p.first, eback_[e], k_));
+                    h = std::min(h, backing_hamming(ukey_[u], p.first, eback_[e], k_));
                 eham[e] = h;
                 if (h < best_h) { second_h = best_h; best_h = h; best_e = e; }
                 else if (h < second_h) second_h = h;
@@ -443,7 +445,7 @@ public:
                 if (v.size() > 1) {
                     for (size_t i = 0; i < v.size(); ++i) {
                         if (i == ci || v[i].second != 1) continue;
-                        if (backing_hamming(v[i].first, v[ci].first, k_) <= 2) {
+                        if (backing_hamming(ukey_[u], v[i].first, v[ci].first, k_) <= 2) {
                             v[ci].second += v[i].second;
                             v[i].second = 0;  // folded
                         }
@@ -456,7 +458,7 @@ public:
                     int best_h = 1 << 30;
                     int32_t best_g = -1;
                     for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
-                        int h = backing_hamming(p.first, eback_[e], k_);
+                        int h = backing_hamming(ukey_[u], p.first, eback_[e], k_);
                         uint32_t g = egid_[e];
                         if (h < best_h || (h == best_h && best_g >= 0 &&
                                            matched[g] > matched[best_g])) {
@@ -496,7 +498,7 @@ public:
                     o.e_begin = static_cast<uint32_t>(oent.size());
                     for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
                         oent.push_back(e);
-                        oham.push_back(backing_hamming(p.first, eback_[e], k_));
+                        oham.push_back(backing_hamming(ukey_[u], p.first, eback_[e], k_));
                     }
                     o.e_end = static_cast<uint32_t>(oent.size());
                     obs.push_back(o);
@@ -917,13 +919,13 @@ public:
                     int gmin = 1 << 30;
                     for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e)
                         gmin = std::min(gmin,
-                                        backing_hamming(p.first, eback_[e], k_));
+                                        backing_hamming(ukey_[u], p.first, eback_[e], k_));
                     if (gmin < VAR_MIN_DH || gmin > VAR_MAX_DH)
                         continue;  // explained by some genome, or junk
                     // attribute to the closest dominant host at this key
                     for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
                         if (!dominant[egid_[e]] || eham[e] > 1) continue;
-                        int dh = backing_hamming(p.first, eback_[e], k_);
+                        int dh = backing_hamming(ukey_[u], p.first, eback_[e], k_);
                         if (dh < best_host_dh) {
                             best_host_dh = dh;
                             best_host = static_cast<int32_t>(egid_[e]);

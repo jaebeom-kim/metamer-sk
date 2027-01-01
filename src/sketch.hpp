@@ -27,9 +27,9 @@ struct Sketch {
     uint64_t scaled = 200;
     uint64_t total_nt = 0;           // summed CDS length (abundance weighting)
     std::vector<uint64_t> keys;      // sorted
-    std::vector<uint64_t> backings;  // parallel to keys
+    std::vector<uint32_t> backings;  // 27-bit payload, stored in 32 bits
 
-    static constexpr uint64_t MAGIC = 0x4D534B3253ULL;  // "MSK2S"
+    static constexpr uint64_t MAGIC = 0x4D534B3353ULL;  // "MSK3S"
 
     void save(const std::string& path) const {
         FILE* f = std::fopen(path.c_str(), "wb");
@@ -38,7 +38,7 @@ struct Sketch {
                            total_nt, keys.size()};
         bool ok = std::fwrite(hdr, 8, 5, f) == 5
             && std::fwrite(keys.data(), 8, keys.size(), f) == keys.size()
-            && std::fwrite(backings.data(), 8, backings.size(), f) == backings.size();
+            && std::fwrite(backings.data(), 4, backings.size(), f) == backings.size();
         ok = (std::fclose(f) == 0) && ok;
         if (!ok) throw std::runtime_error("short write to " + path);
     }
@@ -56,7 +56,7 @@ struct Sketch {
         s.keys.resize(hdr[4]);
         s.backings.resize(hdr[4]);
         if (std::fread(s.keys.data(), 8, s.keys.size(), f) != s.keys.size() ||
-            std::fread(s.backings.data(), 8, s.backings.size(), f) != s.backings.size())
+            std::fread(s.backings.data(), 4, s.backings.size(), f) != s.backings.size())
             throw std::runtime_error("truncated sketch file " + path);
         std::fclose(f);
         return s;
@@ -66,7 +66,7 @@ struct Sketch {
 // Build a sketch from a (multi-)FASTA of stranded CDS sequences.
 inline Sketch sketch_cds(const std::string& fasta_path, int k, uint64_t scaled) {
     const uint64_t thresh = (scaled <= 1) ? ~0ULL : ~0ULL / scaled;
-    std::unordered_map<uint64_t, uint64_t> best;  // key -> min backing
+    std::unordered_map<uint64_t, uint32_t> best;  // key -> min backing
     uint64_t total_nt = 0;
     read_fasta(fasta_path, [&](const std::string&, const std::string& seq) {
         total_nt += seq.size();
@@ -110,9 +110,9 @@ inline CompareResult compare(const Sketch& a, const Sketch& b) {
         else if (a.keys[i] > b.keys[j]) ++j;
         else {
             ++r.shared;
-            ham_sum += backing_hamming(a.backings[i], b.backings[j], a.k);
+            ham_sum += backing_hamming(a.keys[i], a.backings[i], b.backings[j], a.k);
             for (int p = 0; p < 3; ++p)
-                pos_sum[p] += backing_hamming_pos(a.backings[i], b.backings[j], a.k, p);
+                pos_sum[p] += backing_hamming_pos(a.keys[i], a.backings[i], b.backings[j], a.k, p);
             ++i; ++j;
         }
     }
