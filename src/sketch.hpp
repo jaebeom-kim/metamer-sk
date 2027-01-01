@@ -74,7 +74,8 @@ inline Sketch sketch_cds(const std::string& fasta_path, int k, uint64_t scaled) 
             if (splitmix64(key) > thresh) return;
             auto it = best.find(key);
             if (it == best.end()) best.emplace(key, back);
-            else if (back < it->second) it->second = back;
+            else if (backing_lex_less(key, static_cast<uint32_t>(back), it->second, k))
+                it->second = static_cast<uint32_t>(back);
         });
     });
     Sketch s;
