@@ -197,49 +197,59 @@ inline CompareResult compare(const Sketch& a, const Sketch& b, int threads = 1) 
     CompareResult r;
     r.n1 = a.keys.size();
     r.n2 = b.keys.size();
-    size_t i = 0, j = 0;
-    struct SharedKey { size_t ia, ib; int h; int pos[3]; };
-    std::vector<SharedKey> shared;
-    shared.reserve(std::min(a.keys.size(), b.keys.size()));
-    while (i < a.keys.size() && j < b.keys.size()) {
-        if (a.keys[i] < b.keys[j]) ++i;
-        else if (a.keys[i] > b.keys[j]) ++j;
-        else {
-            shared.push_back({i, j, 0, {0, 0, 0}});
-            ++i; ++j;
+#ifndef _OPENMP
+    threads = 1;
+#endif
+    const size_t smaller = std::min(r.n1, r.n2);
+    const size_t blocks = std::min(static_cast<size_t>(std::max(threads, 1)),
+                                   std::max<size_t>(1, smaller / 1024));
+    const size_t block_size = r.n1 / blocks, extra = r.n1 % blocks;
+    size_t shared = 0;
+    long long ham_sum = 0, pos1 = 0, pos2 = 0, pos3 = 0;
+    // Merge separate ranges of A with B. Reduce integers before computing
+    // ratios so the number of threads cannot change the rounding or tie order.
+#pragma omp parallel for schedule(static) num_threads(static_cast<int>(blocks)) if(blocks > 1) \
+    reduction(+: shared, ham_sum, pos1, pos2, pos3)
+    for (size_t block = 0; block < blocks; ++block) {
+        size_t i = block * block_size + std::min(block, extra);
+        const size_t end = i + block_size + (block < extra);
+        if (i == end) continue;
+        size_t j = std::lower_bound(b.keys.begin(), b.keys.end(), a.keys[i]) - b.keys.begin();
+        while (i < end && j < r.n2) {
+            if (a.keys[i] < b.keys[j]) {
+                ++i;
+            } else if (a.keys[i] > b.keys[j]) {
+                ++j;
+            } else {
+                const uint64_t key = a.keys[i];
+                int best_h = 1 << 30;
+                size_t best_a = a.offsets[i], best_b = b.offsets[j];
+                for (size_t ai = a.offsets[i]; ai < a.offsets[i + 1]; ++ai)
+                    for (size_t bi = b.offsets[j]; bi < b.offsets[j + 1]; ++bi) {
+                        const int h = backing_hamming(key, a.backings[ai], b.backings[bi], a.k);
+                        if (h < best_h) { best_h = h; best_a = ai; best_b = bi; }
+                    }
+                const uint32_t ba = a.backings[best_a], bb = b.backings[best_b];
+                ham_sum += best_h;
+                pos1 += backing_hamming_pos(key, ba, bb, a.k, 0);
+                pos2 += backing_hamming_pos(key, ba, bb, a.k, 1);
+                pos3 += backing_hamming_pos(key, ba, bb, a.k, 2);
+                ++shared;
+                ++i;
+                ++j;
+            }
         }
     }
-    r.shared = shared.size();
-    const int T = std::max(1, threads);
-#pragma omp parallel for schedule(static) num_threads(T) if(T > 1 && shared.size() >= 1024)
-    for (long long m = 0; m < static_cast<long long>(shared.size()); ++m) {
-        auto& row = shared[static_cast<size_t>(m)];
-        const size_t ki = row.ia, kj = row.ib;
-        int best_h = 1 << 30;
-        size_t best_a = a.offsets[ki], best_b = b.offsets[kj];
-        for (size_t ai = a.offsets[ki]; ai < a.offsets[ki + 1]; ++ai)
-            for (size_t bi = b.offsets[kj]; bi < b.offsets[kj + 1]; ++bi) {
-                const int h = backing_hamming(a.keys[ki], a.backings[ai], b.backings[bi], a.k);
-                if (h < best_h) { best_h = h; best_a = ai; best_b = bi; }
-            }
-        row.h = best_h;
-        for (int p = 0; p < 3; ++p)
-            row.pos[p] = backing_hamming_pos(a.keys[ki], a.backings[best_a],
-                                             b.backings[best_b], a.k, p);
-    }
-    long long ham_sum = 0, pos_sum[3] = {0, 0, 0};
-    for (const auto& row : shared) {
-        ham_sum += row.h;
-        for (int p = 0; p < 3; ++p) pos_sum[p] += row.pos[p];
-    }
+    r.shared = shared;
     const size_t denom = std::min(r.n1, r.n2);
     r.containment = denom ? static_cast<double>(r.shared) / denom : 0.0;
     if (r.shared) {
         r.mean_ham = static_cast<double>(ham_sum) / r.shared;
         r.persite_div = static_cast<double>(ham_sum) / (r.shared * 3.0 * a.k);
         long long tot = ham_sum ? ham_sum : 1;
-        for (int p = 0; p < 3; ++p)
-            r.pos_frac[p] = static_cast<double>(pos_sum[p]) / tot;
+        r.pos_frac[0] = static_cast<double>(pos1) / tot;
+        r.pos_frac[1] = static_cast<double>(pos2) / tot;
+        r.pos_frac[2] = static_cast<double>(pos3) / tot;
     }
     return r;
 }
