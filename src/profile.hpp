@@ -18,6 +18,7 @@
 #include <cmath>
 #include <array>
 #include <cstdint>
+#include <exception>
 #include <fstream>
 #include <string>
 #include "openmp_compat.hpp"
@@ -289,78 +290,88 @@ public:
     std::vector<GenomeResult> run(const std::string& reads_path) const {
         const size_t nu = ukey_.size();
         std::vector<uint32_t> mult(nu, 0);
-        // Per matched key: full multiset of distinct read backings with counts.
-        // Matched keys are a tiny fraction of the DB (~10^4 of ~10^6-10^7), so
-        // this is a few MB; counts are order-independent (unlike the previous
-        // first-come 3-slot cap) and enable per-backing statistics (error
-        // tests, hidden-congener detection).
-        std::unordered_map<uint32_t,
-                           std::vector<std::pair<uint64_t, uint32_t>>> backings;
+        // Keep distinct backings in first-hit order across the logical shards.
+        // BACKING uses that order to break ties in consensus counts.
+        struct ReadBacking { uint32_t code, count, shard; };
+        std::unordered_map<uint32_t, std::vector<ReadBacking>> backings;
+        auto add_hit = [&](uint32_t u, uint32_t code, uint32_t shard) {
+            ++mult[u];
+            auto& variants = backings[u];
+            auto found = std::find_if(variants.begin(), variants.end(),
+                                      [code](const ReadBacking& b) { return b.code == code; });
+            if (found != variants.end()) {
+                ++found->count;
+                if (found->shard <= shard) return;
+                // A later batch's hit in an earlier shard comes first in
+                // the original traversal. Move it after that shard's prior hits.
+                found->shard = shard;
+                auto pos = std::upper_bound(variants.begin(), found, shard,
+                    [](uint32_t id, const ReadBacking& b) { return id < b.shard; });
+                std::rotate(pos, found, found + 1);
+            } else {
+                auto pos = std::upper_bound(variants.begin(), variants.end(), shard,
+                    [](uint32_t id, const ReadBacking& b) { return id < b.shard; });
+                variants.insert(pos, {code, 1, shard});
+            }
+        };
 
-        auto scan_read = [&](const std::string& seq, auto&& hit) {
+        auto scan_read = [&](const std::string& seq, long& scanned, long& skipped, auto&& hit) {
             if (frame_max_stops_ >= 0)
-                scan_sixframe_filtered(seq, k_, frame_max_stops_,
-                                       frames_scanned_, frames_skipped_, hit);
+                scan_sixframe_filtered(seq, k_, frame_max_stops_, scanned, skipped, hit);
             else
                 scan_sixframe(seq, k_, hit);
         };
-        if (threads_ <= 1) {
+#ifdef _OPENMP
+        const size_t shards = static_cast<size_t>(std::max(1, threads_));
+#else
+        const size_t shards = 1;
+#endif
+        if (shards == 1) {
             read_fasta(reads_path, [&](const std::string&, const std::string& seq) {
-                scan_read(seq, [&](uint64_t key, uint64_t back) {
-                    long u = ufind(key);
-                    if (u < 0) return;
-                    ++mult[u];
-                    auto& v = backings[static_cast<uint32_t>(u)];
-                    for (auto& p : v)
-                        if (p.first == back) { ++p.second; return; }
-                    v.emplace_back(back, 1);
+                scan_read(seq, frames_scanned_, frames_skipped_, [&](uint64_t key, uint64_t back) {
+                    const long u = ufind(key);
+                    if (u >= 0) add_hit(static_cast<uint32_t>(u), static_cast<uint32_t>(back), 0);
                 });
             });
         } else {
-            // threaded scan: shard reads round-robin; per-thread hit lists
-            // (u, backing) merged afterwards — results identical to serial.
-            std::vector<std::string> reads;
-            read_fasta(reads_path, [&](const std::string&, const std::string& s) {
-                reads.push_back(s);
-            });
-            const int T = threads_;
-            std::vector<std::vector<std::pair<uint32_t, uint64_t>>> hits(T);
-            std::vector<long> fsc(T, 0), fsk(T, 0);
-            // schedule(static,1) keeps the same round-robin read ownership as
-            // the previous std::thread implementation. Each thread writes
-            // only to its own hit list and frame counters; merge order below
-            // therefore remains deterministic.
-#pragma omp parallel num_threads(T)
-            {
-                const int t = omp_get_thread_num();
-                auto& h = hits[t];
-                auto hit = [&](uint64_t key, uint64_t back) {
-                    long u = ufind(key);
-                    if (u >= 0)
-                        h.emplace_back(static_cast<uint32_t>(u), back);
+            // Recreate the old round-robin shards even if OpenMP uses fewer
+            // workers. Each batch only buffers hits for its own reads.
+            size_t first_shard = 0;
+            read_fasta_batches(reads_path, [&](const std::vector<std::string>& reads) {
+                struct ShardHits {
+                    std::vector<std::pair<uint32_t, uint32_t>> hits;
+                    long scanned = 0, skipped = 0;
+                    std::exception_ptr error;
                 };
-#pragma omp for schedule(static,1)
-                for (size_t i = 0; i < reads.size(); ++i) {
-                    if (frame_max_stops_ >= 0)
-                        scan_sixframe_filtered(reads[i], k_, frame_max_stops_,
-                                               fsc[t], fsk[t], hit);
-                    else
-                        scan_sixframe(reads[i], k_, hit);
+                const size_t active = std::min(shards, reads.size());
+                std::vector<ShardHits> batch(active);
+#pragma omp parallel for schedule(static) num_threads(static_cast<int>(active)) if(active > 1)
+                for (size_t slot = 0; slot < active; ++slot) {
+                    auto& result = batch[slot];
+                    try {
+                        auto hit = [&](uint64_t key, uint64_t back) {
+                            const long u = ufind(key);
+                            if (u >= 0)
+                                result.hits.emplace_back(static_cast<uint32_t>(u),
+                                                         static_cast<uint32_t>(back));
+                        };
+                        for (size_t i = slot; i < reads.size(); i += shards)
+                            scan_read(reads[i], result.scanned, result.skipped, hit);
+                    } catch (...) {
+                        result.error = std::current_exception();
+                    }
                 }
-            }
-            for (int t = 0; t < T; ++t) {
-                frames_scanned_ += fsc[t];
-                frames_skipped_ += fsk[t];
-            }
-            for (const auto& h : hits)
-                for (const auto& [u, back] : h) {
-                    ++mult[u];
-                    auto& v = backings[u];
-                    bool found = false;
-                    for (auto& p : v)
-                        if (p.first == back) { ++p.second; found = true; break; }
-                    if (!found) v.emplace_back(back, 1);
+                for (size_t slot = 0; slot < active; ++slot) {
+                    const auto& result = batch[slot];
+                    if (result.error) std::rethrow_exception(result.error);
+                    frames_scanned_ += result.scanned;
+                    frames_skipped_ += result.skipped;
+                    const auto shard = static_cast<uint32_t>((first_shard + slot) % shards);
+                    for (const auto& [u, back] : result.hits)
+                        add_hit(u, back, shard);
                 }
+                first_shard = (first_shard + reads.size()) % shards;
+            });
         }
 
         const size_t ng = names_.size();
@@ -396,7 +407,7 @@ public:
             for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
                 int h = 1 << 30;
                 for (const auto& p : v)
-                    h = std::min(h, backing_hamming(ukey_[u], p.first, eback_[e], k_));
+                    h = std::min(h, backing_hamming(ukey_[u], p.code, eback_[e], k_));
                 eham[e] = h;
                 if (h < best_h) { second_h = best_h; best_h = h; best_e = e; }
                 else if (h < second_h) second_h = h;
@@ -472,24 +483,24 @@ public:
                 // consensus = max-count backing
                 size_t ci = 0;
                 for (size_t i = 1; i < v.size(); ++i)
-                    if (v[i].second > v[ci].second) ci = i;
+                    if (v[i].count > v[ci].count) ci = i;
                 if (v.size() > 1) {
                     for (size_t i = 0; i < v.size(); ++i) {
-                        if (i == ci || v[i].second != 1) continue;
-                        if (backing_hamming(ukey_[u], v[i].first, v[ci].first, k_) <= 2) {
-                            v[ci].second += v[i].second;
-                            v[i].second = 0;  // folded
+                        if (i == ci || v[i].count != 1) continue;
+                        if (backing_hamming(ukey_[u], v[i].code, v[ci].code, k_) <= 2) {
+                            v[ci].count += v[i].count;
+                            v[i].count = 0;  // folded
                         }
                     }
                 }
                 // route each surviving backing; collect per-genome (count, min h)
                 std::unordered_map<uint32_t, std::pair<double, int>> got;
                 for (const auto& p : v) {
-                    if (p.second == 0) continue;
+                    if (p.count == 0) continue;
                     int best_h = 1 << 30;
                     int32_t best_g = -1;
                     for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
-                        int h = backing_hamming(ukey_[u], p.first, eback_[e], k_);
+                        int h = backing_hamming(ukey_[u], p.code, eback_[e], k_);
                         uint32_t g = egid_[e];
                         if (h < best_h || (h == best_h && best_g >= 0 &&
                                            matched[g] > matched[best_g])) {
@@ -500,7 +511,7 @@ public:
                     if (best_g < 0) continue;
                     auto& slot = got[best_g];
                     bool first_insert = (slot.first == 0);
-                    slot.first += p.second;
+                    slot.first += p.count;
                     slot.second = first_insert ? best_h
                                                : std::min(slot.second, best_h);
                 }
@@ -528,11 +539,11 @@ public:
                 for (const auto& p : v) {
                     Obs o;
                     o.u = static_cast<uint32_t>(u);
-                    o.count = p.second;
+                    o.count = p.count;
                     o.e_begin = static_cast<uint32_t>(oent.size());
                     for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
                         oent.push_back(e);
-                        oham.push_back(backing_hamming(ukey_[u], p.first, eback_[e], k_));
+                        oham.push_back(backing_hamming(ukey_[u], p.code, eback_[e], k_));
                     }
                     o.e_end = static_cast<uint32_t>(oent.size());
                     obs.push_back(o);
@@ -959,19 +970,19 @@ public:
                     int gmin = 1 << 30;
                     for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e)
                         gmin = std::min(gmin,
-                                        backing_hamming(ukey_[u], p.first, eback_[e], k_));
+                                        backing_hamming(ukey_[u], p.code, eback_[e], k_));
                     if (gmin < VAR_MIN_DH || gmin > VAR_MAX_DH)
                         continue;  // explained by some genome, or junk
                     // attribute to the closest dominant host at this key
                     for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
                         if (!dominant[egid_[e]] || eham[e] > 1) continue;
-                        int dh = backing_hamming(ukey_[u], p.first, eback_[e], k_);
+                        int dh = backing_hamming(ukey_[u], p.code, eback_[e], k_);
                         if (dh < best_host_dh) {
                             best_host_dh = dh;
                             best_host = static_cast<int32_t>(egid_[e]);
                         }
                     }
-                    cnt += p.second;
+                    cnt += p.count;
                 }
                 if (best_host >= 0 && best_host_dh <= VAR_MAX_DH) {
                     auto& s = vs[best_host];
