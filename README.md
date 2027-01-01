@@ -53,7 +53,7 @@ cmake --build build -j
 ## Usage
 
 ```
-metamer-sk sketch -i genome.cds.fna -o genome.msk [-c 200] [-k 9] [--multi]
+metamer-sk sketch -i genome.cds.fna -o genome.msk [-c 200] [-k 9] [-t N] [--multi]
 metamer-sk compare a.msk b.msk [-t N] # TSV: n1 n2 shared containment mean_ham
                                      #      persite_div pos1/2/3_frac
 metamer-sk index sketches/ -o db.mskdb [-t N] # single-file DB (+ sanity report:
