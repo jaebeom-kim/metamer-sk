@@ -12,6 +12,7 @@
 #include <vector>
 #include "extract.hpp"
 #include "fasta.hpp"
+#include "openmp_compat.hpp"
 
 namespace msk {
 
@@ -74,24 +75,52 @@ struct Sketch {
 
 // Build a sketch from a (multi-)FASTA of stranded CDS sequences.
 inline Sketch sketch_cds(const std::string& fasta_path, int k, uint64_t scaled,
-                         bool multi = false) {
+                         bool multi = false, int threads = 1) {
     const uint64_t thresh = (scaled <= 1) ? ~0ULL : ~0ULL / scaled;
     std::unordered_map<uint64_t, std::vector<uint32_t>> by_key;
+    std::vector<std::string> seqs;
     uint64_t total_nt = 0;
     read_fasta(fasta_path, [&](const std::string&, const std::string& seq) {
         total_nt += seq.size();
-        scan_cds(seq, k, [&](uint64_t key, uint64_t back) {
-            if (splitmix64(key) > thresh) return;
-            auto& variants = by_key[key];
-            const uint32_t packed = static_cast<uint32_t>(back);
-            if (variants.empty()) variants.push_back(packed);
-            else if (!multi) {
-                if (packed < variants[0]) variants[0] = packed;
-            } else if (std::find(variants.begin(), variants.end(), packed) == variants.end()) {
-                variants.push_back(packed);
-            }
-        });
+        seqs.push_back(seq);
     });
+    const int T = std::max(1, threads);
+    using KeyMap = std::unordered_map<uint64_t, std::vector<uint32_t>>;
+    std::vector<KeyMap> local(T);
+#pragma omp parallel num_threads(T)
+    {
+        auto& map = local[omp_get_thread_num()];
+#pragma omp for schedule(dynamic,1)
+        for (size_t si = 0; si < seqs.size(); ++si) {
+            scan_cds(seqs[si], k, [&](uint64_t key, uint64_t back) {
+                if (splitmix64(key) > thresh) return;
+                auto& variants = map[key];
+                const uint32_t packed = static_cast<uint32_t>(back);
+                if (variants.empty()) variants.push_back(packed);
+                else if (!multi) {
+                    if (packed < variants[0]) variants[0] = packed;
+                } else if (std::find(variants.begin(), variants.end(), packed) == variants.end()) {
+                    variants.push_back(packed);
+                }
+            });
+        }
+    }
+    // Merge in thread-index order. Single-mode minimum is associative; for
+    // multi mode, deduplication plus the numeric sort below makes bytes
+    // independent of OpenMP scheduling.
+    for (int t = 0; t < T; ++t)
+        for (const auto& kv : local[t]) {
+            auto& dst = by_key[kv.first];
+            if (!multi) {
+                if (dst.empty()) dst.push_back(kv.second[0]);
+                else dst[0] = std::min(dst[0], kv.second[0]);
+            } else {
+                for (uint32_t backing : kv.second)
+                    if (std::find(dst.begin(), dst.end(), backing) == dst.end())
+                        dst.push_back(backing);
+            }
+        }
+    for (auto& map : local) KeyMap().swap(map);
     Sketch s;
     s.k = k;
     s.scaled = scaled;
@@ -119,7 +148,7 @@ struct CompareResult {
     double pos_frac[3] = {0, 0, 0};
 };
 
-inline CompareResult compare(const Sketch& a, const Sketch& b) {
+inline CompareResult compare(const Sketch& a, const Sketch& b, int threads = 1) {
     if (a.k != b.k) throw std::runtime_error("k mismatch");
     if (a.scaled != b.scaled)
         throw std::runtime_error("scaled mismatch: sketches sampled at "
@@ -128,25 +157,39 @@ inline CompareResult compare(const Sketch& a, const Sketch& b) {
     r.n1 = a.keys.size();
     r.n2 = b.keys.size();
     size_t i = 0, j = 0;
-    long long ham_sum = 0, pos_sum[3] = {0, 0, 0};
+    struct SharedKey { size_t ia, ib; int h; int pos[3]; };
+    std::vector<SharedKey> shared;
+    shared.reserve(std::min(a.keys.size(), b.keys.size()));
     while (i < a.keys.size() && j < b.keys.size()) {
         if (a.keys[i] < b.keys[j]) ++i;
         else if (a.keys[i] > b.keys[j]) ++j;
         else {
-            ++r.shared;
-            int best_h = 1 << 30;
-            size_t best_a = a.offsets[i], best_b = b.offsets[j];
-            for (size_t ai = a.offsets[i]; ai < a.offsets[i + 1]; ++ai)
-                for (size_t bi = b.offsets[j]; bi < b.offsets[j + 1]; ++bi) {
-                    const int h = backing_hamming(a.keys[i], a.backings[ai], b.backings[bi], a.k);
-                    if (h < best_h) { best_h = h; best_a = ai; best_b = bi; }
-                }
-            ham_sum += best_h;
-            for (int p = 0; p < 3; ++p)
-                pos_sum[p] += backing_hamming_pos(a.keys[i], a.backings[best_a],
-                                                  b.backings[best_b], a.k, p);
+            shared.push_back({i, j, 0, {0, 0, 0}});
             ++i; ++j;
         }
+    }
+    r.shared = shared.size();
+    const int T = std::max(1, threads);
+#pragma omp parallel for schedule(static) num_threads(T) if(T > 1 && shared.size() >= 1024)
+    for (long long m = 0; m < static_cast<long long>(shared.size()); ++m) {
+        auto& row = shared[static_cast<size_t>(m)];
+        const size_t ki = row.ia, kj = row.ib;
+        int best_h = 1 << 30;
+        size_t best_a = a.offsets[ki], best_b = b.offsets[kj];
+        for (size_t ai = a.offsets[ki]; ai < a.offsets[ki + 1]; ++ai)
+            for (size_t bi = b.offsets[kj]; bi < b.offsets[kj + 1]; ++bi) {
+                const int h = backing_hamming(a.keys[ki], a.backings[ai], b.backings[bi], a.k);
+                if (h < best_h) { best_h = h; best_a = ai; best_b = bi; }
+            }
+        row.h = best_h;
+        for (int p = 0; p < 3; ++p)
+            row.pos[p] = backing_hamming_pos(a.keys[ki], a.backings[best_a],
+                                             b.backings[best_b], a.k, p);
+    }
+    long long ham_sum = 0, pos_sum[3] = {0, 0, 0};
+    for (const auto& row : shared) {
+        ham_sum += row.h;
+        for (int p = 0; p < 3; ++p) pos_sum[p] += row.pos[p];
     }
     const size_t denom = std::min(r.n1, r.n2);
     r.containment = denom ? static_cast<double>(r.shared) / denom : 0.0;

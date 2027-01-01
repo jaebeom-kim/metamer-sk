@@ -54,13 +54,20 @@ cmake --build build -j
 
 ```
 metamer-sk sketch -i genome.cds.fna -o genome.msk [-c 200] [-k 9] [--multi]
-metamer-sk compare a.msk b.msk       # TSV: n1 n2 shared containment mean_ham
+metamer-sk compare a.msk b.msk [-t N] # TSV: n1 n2 shared containment mean_ham
                                      #      persite_div pos1/2/3_frac
-metamer-sk index sketches/ -o db.mskdb   # single-file DB (+ sanity report:
+metamer-sk index sketches/ -o db.mskdb [-t N] # single-file DB (+ sanity report:
                                          # density outliers, duplicate sketches)
 metamer-sk profile -d db.mskdb -r reads.fq.gz --assign bem \
     [--genus-map map.tsv] [-t N] [--err-rate EPS] > profile.tsv
 ```
+
+`sketch` also accepts `-t N`; its default is one thread. On AppleClang,
+OpenMP is enabled when CMake finds `libomp`. If needed, pass the compiler and
+library hints used by Metabuli's macOS build, for example
+`-DOpenMP_CXX_FLAGS="-Xpreprocessor -fopenmp -I<libomp>/include"`
+`-DOpenMP_CXX_LIB_NAMES=omp -DOpenMP_omp_LIBRARY=<libomp>/lib/libomp.a`.
+Without OpenMP, all commands still build and `-t` runs serially.
 
 `-d` accepts either a directory of `.msk` sketches or a `db.mskdb` container.
 Reads may be FASTA or FASTQ, plain or gzipped. Gene calling for reference

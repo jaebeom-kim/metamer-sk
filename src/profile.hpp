@@ -20,7 +20,7 @@
 #include <cstdint>
 #include <fstream>
 #include <string>
-#include <thread>
+#include "openmp_compat.hpp"
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -326,25 +326,28 @@ public:
             const int T = threads_;
             std::vector<std::vector<std::pair<uint32_t, uint64_t>>> hits(T);
             std::vector<long> fsc(T, 0), fsk(T, 0);
-            std::vector<std::thread> pool;
-            for (int t = 0; t < T; ++t)
-                pool.emplace_back([&, t]() {
-                    auto& h = hits[t];
-                    auto hit = [&](uint64_t key, uint64_t back) {
-                        long u = ufind(key);
-                        if (u >= 0)
-                            h.emplace_back(static_cast<uint32_t>(u), back);
-                    };
-                    for (size_t i = t; i < reads.size(); i += T) {
-                        if (frame_max_stops_ >= 0)
-                            scan_sixframe_filtered(reads[i], k_,
-                                                   frame_max_stops_,
-                                                   fsc[t], fsk[t], hit);
-                        else
-                            scan_sixframe(reads[i], k_, hit);
-                    }
-                });
-            for (auto& th : pool) th.join();
+            // schedule(static,1) keeps the same round-robin read ownership as
+            // the previous std::thread implementation. Each thread writes
+            // only to its own hit list and frame counters; merge order below
+            // therefore remains deterministic.
+#pragma omp parallel num_threads(T)
+            {
+                const int t = omp_get_thread_num();
+                auto& h = hits[t];
+                auto hit = [&](uint64_t key, uint64_t back) {
+                    long u = ufind(key);
+                    if (u >= 0)
+                        h.emplace_back(static_cast<uint32_t>(u), back);
+                };
+#pragma omp for schedule(static,1)
+                for (size_t i = 0; i < reads.size(); ++i) {
+                    if (frame_max_stops_ >= 0)
+                        scan_sixframe_filtered(reads[i], k_, frame_max_stops_,
+                                               fsc[t], fsk[t], hit);
+                    else
+                        scan_sixframe(reads[i], k_, hit);
+                }
+            }
             for (int t = 0; t < T; ++t) {
                 frames_scanned_ += fsc[t];
                 frames_skipped_ += fsk[t];
@@ -381,6 +384,12 @@ public:
         for (size_t u = 0; u < nu; ++u) {
             if (!mult[u]) continue;
             mu.push_back(u);
+        }
+        struct ClearWin { uint32_t genome = 0; bool won = false; };
+        std::vector<ClearWin> key_clearwin(mu.size());
+#pragma omp parallel for schedule(static) num_threads(threads_) if(threads_ > 1 && mu.size() >= 512)
+        for (long long mi = 0; mi < static_cast<long long>(mu.size()); ++mi) {
+            const size_t u = mu[static_cast<size_t>(mi)];
             const auto& v = backings.at(static_cast<uint32_t>(u));
             int best_h = 1 << 30, second_h = 1 << 30;
             uint32_t best_e = uoff_[u];
@@ -393,8 +402,11 @@ public:
                 else if (h < second_h) second_h = h;
             }
             if (best_h <= 1 && best_h < second_h)
-                ++clearwins[egid_[best_e]];
+                key_clearwin[static_cast<size_t>(mi)] = {egid_[best_e], true};
         }
+        // Integer reduction in the original key order preserves exact output.
+        for (const auto& w : key_clearwin)
+            if (w.won) ++clearwins[w.genome];
 
         // assignment stage -> soft per-genome stats (WTA produces 0/1 weights)
         // strata: multiplicity-1 vs >=2 (error correction), counts for lambda
@@ -424,7 +436,11 @@ public:
 
         if (assign_ == Assign::WTA) {
             // winner-take-all: min ham; tie -> larger matched count
-            for (size_t u : mu) {
+            struct Winner { int32_t genome = -1; int h = 1 << 30; };
+            std::vector<Winner> winners(mu.size());
+#pragma omp parallel for schedule(static) num_threads(threads_) if(threads_ > 1 && mu.size() >= 512)
+            for (long long mi = 0; mi < static_cast<long long>(mu.size()); ++mi) {
+                const size_t u = mu[static_cast<size_t>(mi)];
                 int best_h = 1 << 30;
                 int32_t best_g = -1;
                 for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
@@ -436,14 +452,22 @@ public:
                         best_g = static_cast<int32_t>(g);
                     }
                 }
-                if (best_g >= 0) accumulate(u, best_g, 1.0, best_h);
+                winners[static_cast<size_t>(mi)] = {best_g, best_h};
             }
+            for (size_t mi = 0; mi < mu.size(); ++mi)
+                if (winners[mi].genome >= 0)
+                    accumulate(mu[mi], winners[mi].genome, 1.0, winners[mi].h);
         } else if (assign_ == Assign::BACKING) {
             // Each distinct (backing, count) routes independently to the genome
             // whose reference backing it matches best. Error guard: count-1
             // backings within Hamming 2 of the key's count-majority (consensus)
             // backing are folded into the consensus instead of routing alone.
-            for (size_t u : mu) {
+            struct Routed { uint32_t genome; double count; int h; };
+            std::vector<std::vector<Routed>> routes(mu.size());
+#pragma omp parallel for schedule(static) num_threads(threads_) if(threads_ > 1 && mu.size() >= 256)
+            for (long long mi = 0; mi < static_cast<long long>(mu.size()); ++mi) {
+                const size_t u = mu[static_cast<size_t>(mi)];
+                auto& output = routes[static_cast<size_t>(mi)];
                 auto v = backings.at(static_cast<uint32_t>(u));  // copy (we fold)
                 // consensus = max-count backing
                 size_t ci = 0;
@@ -481,8 +505,11 @@ public:
                                                : std::min(slot.second, best_h);
                 }
                 for (const auto& kv : got)
-                    accumulate_m(kv.first, 1.0, kv.second.second, kv.second.first);
+                    output.push_back({kv.first, kv.second.first, kv.second.second});
             }
+            for (const auto& per_key : routes)
+                for (const auto& item : per_key)
+                    accumulate_m(item.genome, 1.0, item.h, item.count);
         } else if (assign_ == Assign::BEM) {
             // Backing-level EM: observation unit = one distinct read backing
             // (with its copy count) of one key. Soft responsibilities
@@ -528,7 +555,10 @@ public:
             }
             std::vector<double> resp(oent.size(), 0.0);
             auto e_step = [&]() {
-                for (const Obs& o : obs) {
+                // Each observation owns a disjoint responsibility range.
+#pragma omp parallel for schedule(static) num_threads(threads_) if(threads_ > 1 && obs.size() >= 512)
+                for (long long oi = 0; oi < static_cast<long long>(obs.size()); ++oi) {
+                    const Obs& o = obs[static_cast<size_t>(oi)];
                     double zmax = -1e300;
                     for (uint32_t i = o.e_begin; i < o.e_end; ++i) {
                         uint32_t g = egid_[oent[i]];
@@ -621,7 +651,10 @@ public:
             }
             std::vector<double> resp(ekey_.size(), 0.0);
             auto e_step = [&]() {
-                for (size_t u : mu) {
+                // Each unique key owns a disjoint entry range in resp.
+#pragma omp parallel for schedule(static) num_threads(threads_) if(threads_ > 1 && mu.size() >= 512)
+                for (long long mi = 0; mi < static_cast<long long>(mu.size()); ++mi) {
+                    const size_t u = mu[static_cast<size_t>(mi)];
                     double zmax = -1e300;
                     for (uint32_t e = uoff_[u]; e < uoff_[u + 1]; ++e) {
                         uint32_t g = egid_[e];

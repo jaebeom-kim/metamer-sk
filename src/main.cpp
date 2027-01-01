@@ -15,10 +15,10 @@ static int usage() {
     std::fprintf(stderr,
         "metamer-sk — metamer FracMinHash sketching (M15-9 configuration)\n"
         "usage:\n"
-        "  metamer-sk sketch -i <cds.fna> -o <out.msk> [-c <scaled=200>] [-k <9>] [--multi]\n"
+        "  metamer-sk sketch -i <cds.fna> -o <out.msk> [-c <scaled=200>] [-k <9>] [-t <threads=1>] [--multi]\n"
         "                           --multi stores every distinct backing per sampled key\n"
-        "  metamer-sk compare <a.msk> <b.msk>\n"
-        "  metamer-sk index <sketch_dir> -o <db.mskdb>   (+ sanity report)\n"
+        "  metamer-sk compare <a.msk> <b.msk> [-t <threads=1>]\n"
+        "  metamer-sk index <sketch_dir> -o <db.mskdb> [-t <threads=1>]   (+ sanity report)\n"
         "  metamer-sk profile -d <sketch_dir|db.mskdb> -r <reads.fa/fq[.gz]>\n"
         "     [--assign wta|em|backing|bem]\n"
         "                           key assignment: winner-take-all (default),\n"
@@ -34,6 +34,9 @@ static int usage() {
 static int run_cli(int argc, char** argv);
 
 int main(int argc, char** argv) {
+#ifdef _OPENMP
+    omp_set_dynamic(0);  // honor each command's explicit -t count
+#endif
     try {
         return run_cli(argc, argv);
     } catch (const std::exception& e) {
@@ -50,6 +53,7 @@ static int run_cli(int argc, char** argv) {
         std::string in, out;
         uint64_t scaled = 200;
         int k = 9;
+        int threads = 1;
         bool multi = false;
         for (int i = 2; i < argc;) {
             if (!std::strcmp(argv[i], "--multi")) { multi = true; ++i; continue; }
@@ -58,11 +62,12 @@ static int run_cli(int argc, char** argv) {
             else if (!std::strcmp(argv[i], "-o")) out = argv[i + 1];
             else if (!std::strcmp(argv[i], "-c")) scaled = std::strtoull(argv[i + 1], nullptr, 10);
             else if (!std::strcmp(argv[i], "-k")) k = std::atoi(argv[i + 1]);
+            else if (!std::strcmp(argv[i], "-t")) threads = std::max(1, std::atoi(argv[i + 1]));
             else return usage();
             i += 2;
         }
         if (in.empty() || out.empty() || k < 2 || k > 10) return usage();
-        msk::Sketch s = msk::sketch_cds(in, k, scaled, multi);
+        msk::Sketch s = msk::sketch_cds(in, k, scaled, multi, threads);
         s.save(out);
         std::fprintf(stderr, "sketched %zu keys (k=%d, c=%llu) -> %s\n",
                      s.keys.size(), k, (unsigned long long)scaled, out.c_str());
@@ -72,8 +77,11 @@ static int run_cli(int argc, char** argv) {
     if (cmd == "index") {
         // metamer-sk index <sketch_dir> -o db.mskdb  (+ sanity report)
         std::string dir, out;
+        int threads = 1;
         for (int i = 2; i < argc; ++i) {
             if (!std::strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
+            else if (!std::strcmp(argv[i], "-t") && i + 1 < argc)
+                threads = std::max(1, std::atoi(argv[++i]));
             else if (argv[i][0] != '-') dir = argv[i];
             else return usage();
         }
@@ -93,8 +101,7 @@ static int run_cli(int argc, char** argv) {
         std::vector<double> dens;
         std::unordered_map<uint64_t, std::string> keyhash;
         int warn = 0;
-        for (const auto& fn : files) {
-            msk::Sketch s = msk::Sketch::load(dir + "/" + fn);
+        auto consume = [&](const std::string& fn, msk::Sketch&& s) {
             std::string name = fn.substr(0, fn.size() - 4);
             if (s.total_nt > 0)
                 dens.push_back(1e6 * s.keys.size() / s.total_nt);
@@ -107,6 +114,19 @@ static int run_cli(int argc, char** argv) {
                 ++warn;
             } else keyhash.emplace(h, name);
             prof.add_genome(name, s);
+        };
+        // Load a small batch concurrently, then consume it in filename order.
+        // This keeps DB construction deterministic without holding every
+        // sketch in memory at once.
+        for (size_t start = 0; start < files.size(); start += static_cast<size_t>(threads)) {
+            const size_t count = std::min(static_cast<size_t>(threads), files.size() - start);
+            std::vector<msk::Sketch> batch(count);
+#pragma omp parallel for schedule(static) num_threads(threads) if(threads > 1 && count > 1)
+            for (long long j = 0; j < static_cast<long long>(count); ++j)
+                batch[static_cast<size_t>(j)] =
+                    msk::Sketch::load(dir + "/" + files[start + static_cast<size_t>(j)]);
+            for (size_t j = 0; j < count; ++j)
+                consume(files[start + j], std::move(batch[j]));
         }
         if (!dens.empty()) {
             std::vector<double> sorted = dens;
@@ -230,10 +250,15 @@ static int run_cli(int argc, char** argv) {
     }
 
     if (cmd == "compare") {
-        if (argc != 4) return usage();
+        if (argc != 4 && argc != 6) return usage();
+        int threads = 1;
+        if (argc == 6) {
+            if (std::strcmp(argv[4], "-t")) return usage();
+            threads = std::max(1, std::atoi(argv[5]));
+        }
         msk::Sketch a = msk::Sketch::load(argv[2]);
         msk::Sketch b = msk::Sketch::load(argv[3]);
-        msk::CompareResult r = msk::compare(a, b);
+        msk::CompareResult r = msk::compare(a, b, threads);
         std::printf("n1\tn2\tshared\tcontainment\tmean_ham\tpersite_div\t"
                     "pos1_frac\tpos2_frac\tpos3_frac\n");
         std::printf("%zu\t%zu\t%zu\t%.6f\t%.6f\t%.8f\t%.6f\t%.6f\t%.6f\n",
