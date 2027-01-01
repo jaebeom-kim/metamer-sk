@@ -32,7 +32,7 @@ for Hamming comparison).
   residue); reset-on-N; backing Hamming decodes the codon indices with the AA key.
 - `src/sketch.hpp` — FracMinHash (splitmix64 on the key, keep if
   hash ≤ 2⁶⁴/c), binary sketch format, sorted-merge compare. Default sketches
-  keep one nucleotide-lexicographic minimum backing per key. `--multi` keeps
+  keep one minimum Metabuli codon-index backing per key. `--multi` keeps
   each distinct backing for every sampled key and compares each shared key by
   its minimum backing-pair Hamming distance. Multi-backing sketches are for
   genome-pair comparison; `index` and `profile` currently accept single-backing

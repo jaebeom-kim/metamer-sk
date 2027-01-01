@@ -126,17 +126,4 @@ inline int backing_hamming_pos(uint64_t key, uint64_t a, uint64_t b, int k, int 
     return h;
 }
 
-// Preserve the old raw-nucleotide canonical backing choice. Metabuli's
-// relative codon indices are not in nucleotide sort order.
-inline bool backing_lex_less(uint64_t key, uint32_t a, uint32_t b, int k) {
-    const auto& gc = group_codons();
-    for (int i = 0; i < k; ++i) {
-        const int g = (key >> (4 * (k - 1 - i))) & 15;
-        const int ca = gc[g][(a >> (3 * (k - 1 - i))) & 7];
-        const int cb = gc[g][(b >> (3 * (k - 1 - i))) & 7];
-        if (ca != cb) return ca < cb;
-    }
-    return false;
-}
-
 }  // namespace msk

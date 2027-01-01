@@ -86,7 +86,7 @@ inline Sketch sketch_cds(const std::string& fasta_path, int k, uint64_t scaled,
             const uint32_t packed = static_cast<uint32_t>(back);
             if (variants.empty()) variants.push_back(packed);
             else if (!multi) {
-                if (backing_lex_less(key, packed, variants[0], k)) variants[0] = packed;
+                if (packed < variants[0]) variants[0] = packed;
             } else if (std::find(variants.begin(), variants.end(), packed) == variants.end()) {
                 variants.push_back(packed);
             }
@@ -104,9 +104,7 @@ inline Sketch sketch_cds(const std::string& fasta_path, int k, uint64_t scaled,
     s.offsets.push_back(0);
     for (uint64_t key : s.keys) {
         auto& variants = by_key[key];
-        std::sort(variants.begin(), variants.end(), [&](uint32_t a, uint32_t b) {
-            return backing_lex_less(key, a, b, k);
-        });
+        std::sort(variants.begin(), variants.end());
         s.backings.insert(s.backings.end(), variants.begin(), variants.end());
         if (s.backings.size() > UINT32_MAX)
             throw std::runtime_error("too many backing variants for 32-bit offsets");
