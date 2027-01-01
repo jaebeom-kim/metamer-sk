@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -48,10 +49,11 @@ struct Sketch {
     }
 
     static Sketch load(const std::string& path) {
-        FILE* f = std::fopen(path.c_str(), "rb");
+        std::unique_ptr<FILE, decltype(&std::fclose)> f(std::fopen(path.c_str(), "rb"),
+                                                       &std::fclose);
         if (!f) throw std::runtime_error("cannot read " + path);
         uint64_t hdr[7];
-        if (std::fread(hdr, 8, 7, f) != 7 || hdr[0] != MAGIC)
+        if (std::fread(hdr, 8, 7, f.get()) != 7 || hdr[0] != MAGIC)
             throw std::runtime_error("bad sketch file " + path);
         Sketch s;
         s.k = static_cast<int>(hdr[1]);
@@ -61,14 +63,13 @@ struct Sketch {
         s.keys.resize(hdr[4]);
         s.offsets.resize(s.keys.size() + 1);
         s.backings.resize(hdr[5]);
-        if (std::fread(s.keys.data(), 8, s.keys.size(), f) != s.keys.size() ||
-            std::fread(s.offsets.data(), 4, s.offsets.size(), f) != s.offsets.size() ||
-            std::fread(s.backings.data(), 4, s.backings.size(), f) != s.backings.size())
+        if (std::fread(s.keys.data(), 8, s.keys.size(), f.get()) != s.keys.size() ||
+            std::fread(s.offsets.data(), 4, s.offsets.size(), f.get()) != s.offsets.size() ||
+            std::fread(s.backings.data(), 4, s.backings.size(), f.get()) != s.backings.size())
             throw std::runtime_error("truncated sketch file " + path);
         if (s.offsets.empty() || s.offsets.front() != 0 ||
             s.offsets.back() != s.backings.size())
             throw std::runtime_error("invalid backing offsets in " + path);
-        std::fclose(f);
         return s;
     }
 };

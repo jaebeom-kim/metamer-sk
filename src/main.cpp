@@ -121,12 +121,19 @@ static int run_cli(int argc, char** argv) {
         for (size_t start = 0; start < files.size(); start += static_cast<size_t>(threads)) {
             const size_t count = std::min(static_cast<size_t>(threads), files.size() - start);
             std::vector<msk::Sketch> batch(count);
-#pragma omp parallel for schedule(static) num_threads(threads) if(threads > 1 && count > 1)
-            for (long long j = 0; j < static_cast<long long>(count); ++j)
-                batch[static_cast<size_t>(j)] =
-                    msk::Sketch::load(dir + "/" + files[start + static_cast<size_t>(j)]);
-            for (size_t j = 0; j < count; ++j)
+            std::vector<std::exception_ptr> errors(count);
+#pragma omp parallel for schedule(static) num_threads(static_cast<int>(count)) if(count > 1)
+            for (size_t j = 0; j < count; ++j) {
+                try {
+                    batch[j] = msk::Sketch::load(dir + "/" + files[start + j]);
+                } catch (...) {
+                    errors[j] = std::current_exception();
+                }
+            }
+            for (size_t j = 0; j < count; ++j) {
+                if (errors[j]) std::rethrow_exception(errors[j]);
                 consume(files[start + j], std::move(batch[j]));
+            }
         }
         if (!dens.empty()) {
             std::vector<double> sorted = dens;
